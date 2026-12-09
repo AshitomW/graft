@@ -361,14 +361,13 @@ impl GraftServer {
         Ok(index)
     }
 
-    /// Submits a key-value write to `group_id`, replicates any large blob to a write quorum
-    /// beforehand, and awaits consensus commit + state-machine application.
-    pub async fn propose_kv_committed(
+    /// Proposes an arbitrary command payload to `group_id`, replicates any large blob to a
+    /// write quorum beforehand, and awaits consensus commit + state-machine application.
+    pub async fn propose_command(
         server: &Arc<Mutex<Self>>,
         group_id: GroupId,
-        key: Vec<u8>,
-        value: Vec<u8>,
-    ) -> Result<Index, ServerError> {
+        raw_payload: Vec<u8>,
+    ) -> Result<(Index, Vec<u8>), ServerError> {
         let (prepared, blob_rx) = {
             let mut s = server.lock().await;
             let (voters, quorum_model, leader_hint, is_leader) = {
@@ -387,8 +386,7 @@ impl GraftServer {
                 return Err(ServerError::NotLeader { leader_hint });
             }
 
-            let raw = KvStateMachine::encode_put(&key, &value);
-            let (prepared, out_of_band) = s.payloads.prepare_proposal_with_blob(raw)?;
+            let (prepared, out_of_band) = s.payloads.prepare_proposal_with_blob(raw_payload)?;
 
             let blob_rx = if let Some((digest, blob_data)) = out_of_band {
                 let write_quorum = match quorum_model {
@@ -464,19 +462,36 @@ impl GraftServer {
         };
 
         match tokio::time::timeout(Duration::from_secs(10), commit_rx).await {
-            Ok(Ok(Ok(_))) => Ok(index),
+            Ok(Ok(Ok(resp))) => Ok((index, resp)),
             Ok(Ok(Err(e))) => Err(e),
             _ => Err(ServerError::Timeout),
         }
     }
 
-    /// Performs a linearizable read on `group_id` using `LeaseManager` when valid,
-    /// falling back to `ReadIndex` quorum heartbeat + apply barrier.
-    pub async fn read_kv_linearizable(
+    /// Submits a key-value write to `group_id`, replicates any large blob to a write quorum
+    /// beforehand, and awaits consensus commit + state-machine application.
+    pub async fn propose_kv_committed(
         server: &Arc<Mutex<Self>>,
         group_id: GroupId,
-        key: &[u8],
-    ) -> Result<Option<Vec<u8>>, ServerError> {
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<Index, ServerError> {
+        let raw = KvStateMachine::encode_put(&key, &value);
+        let (index, _) = Self::propose_command(server, group_id, raw).await?;
+        Ok(index)
+    }
+
+    /// Performs a linearizable read query against `group_id`'s `StateMachine` using
+    /// `LeaseManager` when valid, falling back to `ReadIndex` quorum heartbeat + apply barrier.
+    pub async fn read_state_linearizable<F, R>(
+        server: &Arc<Mutex<Self>>,
+        group_id: GroupId,
+        f: F,
+    ) -> Result<R, ServerError>
+    where
+        F: FnOnce(&dyn StateMachine) -> R,
+    {
+        let mut reader = Some(f);
         let read_rx = {
             let mut s = server.lock().await;
             let now = s.start_instant.elapsed();
@@ -501,12 +516,11 @@ impl GraftServer {
 
             if let Some(grp) = s.groups.get(&group_id) {
                 let lease_ok = grp.lease.is_valid_at(now) || is_single_node;
-                if lease_ok && grp.applied_index >= commit_idx {
-                    let kv = grp
-                        .state_machine
-                        .as_any()
-                        .downcast_ref::<KvStateMachine>();
-                    return Ok(kv.and_then(|m| m.get(key)));
+                if lease_ok
+                    && grp.applied_index >= commit_idx
+                    && let Some(op) = reader.take()
+                {
+                    return Ok(op(&*grp.state_machine));
                 }
             }
 
@@ -538,24 +552,41 @@ impl GraftServer {
                     .groups
                     .get(&group_id)
                     .ok_or(ServerError::GroupNotFound(group_id))?;
-                let kv = grp
-                    .state_machine
-                    .as_any()
-                    .downcast_ref::<KvStateMachine>();
-                Ok(kv.and_then(|m| m.get(key)))
+                let op = reader
+                    .take()
+                    .ok_or_else(|| ServerError::ReadFailed("reader consumed".into()))?;
+                Ok(op(&*grp.state_machine))
             }
             Ok(Ok(Err(e))) => Err(e),
             _ => Err(ServerError::Timeout),
         }
     }
 
-    /// Serves a consistent snapshot read from a follower (or leader) if `read_ts <= closed_timestamp`.
-    pub fn read_kv_follower(
-        &self,
+    /// Performs a linearizable read on `group_id` using `LeaseManager` when valid,
+    /// falling back to `ReadIndex` quorum heartbeat + apply barrier.
+    pub async fn read_kv_linearizable(
+        server: &Arc<Mutex<Self>>,
         group_id: GroupId,
         key: &[u8],
-        read_ts: u64,
     ) -> Result<Option<Vec<u8>>, ServerError> {
+        Self::read_state_linearizable(server, group_id, |sm| {
+            sm.as_any()
+                .downcast_ref::<KvStateMachine>()
+                .and_then(|m| m.get(key))
+        })
+        .await
+    }
+
+    /// Serves a consistent snapshot query from a follower (or leader) if `read_ts <= closed_timestamp`.
+    pub fn read_state_follower<F, R>(
+        &self,
+        group_id: GroupId,
+        read_ts: u64,
+        f: F,
+    ) -> Result<R, ServerError>
+    where
+        F: FnOnce(&dyn StateMachine) -> R,
+    {
         let grp = self
             .groups
             .get(&group_id)
@@ -566,11 +597,33 @@ impl GraftServer {
                 grp.closed_ts.current()
             )));
         }
-        let kv = grp
-            .state_machine
-            .as_any()
-            .downcast_ref::<KvStateMachine>();
-        Ok(kv.and_then(|m| m.get(key)))
+        Ok(f(&*grp.state_machine))
+    }
+
+    /// Serves a consistent snapshot read from a follower (or leader) if `read_ts <= closed_timestamp`.
+    pub fn read_kv_follower(
+        &self,
+        group_id: GroupId,
+        key: &[u8],
+        read_ts: u64,
+    ) -> Result<Option<Vec<u8>>, ServerError> {
+        self.read_state_follower(group_id, read_ts, |sm| {
+            sm.as_any()
+                .downcast_ref::<KvStateMachine>()
+                .and_then(|m| m.get(key))
+        })
+    }
+
+    /// Runs a local read closure against `group_id`'s `StateMachine`.
+    pub fn read_state_local<F, R>(&self, group_id: GroupId, f: F) -> Result<R, ServerError>
+    where
+        F: FnOnce(&dyn StateMachine) -> R,
+    {
+        let grp = self
+            .groups
+            .get(&group_id)
+            .ok_or(ServerError::GroupNotFound(group_id))?;
+        Ok(f(&*grp.state_machine))
     }
 
     /// Returns the current closed timestamp known to `group_id`.
@@ -721,6 +774,16 @@ impl GraftServer {
         self.router
             .engine(group_id)
             .map(|e| e.config.peers.clone())
+    }
+
+    /// Returns the known current leader node ID for `group_id`.
+    pub fn leader_id(&self, group_id: GroupId) -> Option<NodeId> {
+        self.router.engine(group_id).and_then(|e| e.leader_id)
+    }
+
+    /// Returns the smoothed local health score in `[0.0, 1.0]` (defaults to `1.0`).
+    pub fn health_score(&self) -> f64 {
+        self.health.local_score().unwrap_or(1.0)
     }
 
     /// Returns a reference to the Range 0 `MetadataRouter`.
