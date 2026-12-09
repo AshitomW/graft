@@ -1,8 +1,13 @@
 use std::collections::{HashMap, HashSet};
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use crate::config::RaftConfig;
 use crate::log::RaftLog;
 use crate::message::{Message, MessagePayload};
-use crate::types::{HardState, Index, LogEntry, NodeId, Role, Term};
+use crate::types::{
+    ConfChange, ConfChangeKind, EntryType, HardState, Index, LogEntry, NodeId, Ready, Role,
+    SnapshotMeta, Term,
+};
 
 /// Pure deterministic Raft consensus state machine.
 pub struct RaftEngine {
@@ -14,7 +19,7 @@ pub struct RaftEngine {
     pub current_term: Term,
     /// Candidate voted for in current term.
     pub voted_for: Option<NodeId>,
-    /// Sequential log.
+    /// Sequential log (with optional compacted snapshot prefix).
     pub log: RaftLog,
     /// Highest log index known to be committed.
     pub commit_index: Index,
@@ -42,15 +47,39 @@ pub struct RaftEngine {
     pub lead_transferee: Option<NodeId>,
     /// Messages queued for network transmission.
     pub outbox: Vec<Message>,
+    /// When true, health monitor suppresses initiating voluntary election campaigns.
+    pub candidacy_suppressed: bool,
+    /// Monotonic closed timestamp published by the leader for follower reads.
+    pub closed_timestamp: u64,
+    /// Highest closed timestamp received from the leader (follower side).
+    pub peer_closed_timestamp: u64,
+
+    rng: ChaCha8Rng,
+    last_persisted_hard_state: HardState,
+    last_persisted_log_index: Index,
+    pending_truncation: Option<Index>,
+    local_snapshot: Option<(SnapshotMeta, Vec<u8>)>,
+    pending_snapshot_to_apply: Option<(SnapshotMeta, Vec<u8>)>,
+    pending_conf_index: Index,
+    pending_read_acks: Vec<(u64, NodeId)>,
 }
 
 impl RaftEngine {
-    /// Creates a new Raft state machine engine.
+    /// Creates a new Raft state machine engine with a deterministic seed derived from `config.id`.
     pub fn new(config: RaftConfig) -> Self {
-        let is_learner = config.learners.contains(&config.id);
-        let election_timeout = config.election_tick + (config.id * 2) % (config.election_tick.max(2));
+        let seed = config
+            .id
+            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
+            ^ 0xA076_1D64_78BD_642F;
+        Self::with_seed(config, seed)
+    }
 
-        let mut engine = Self {
+    /// Creates a new Raft state machine engine with an explicit PRNG seed.
+    pub fn with_seed(config: RaftConfig, seed: u64) -> Self {
+        let mut rng = ChaCha8Rng::seed_from_u64(seed);
+        let election_timeout = Self::sample_election_timeout(&mut rng, config.election_tick);
+
+        Self {
             config,
             role: Role::Follower,
             current_term: 0,
@@ -69,13 +98,85 @@ impl RaftEngine {
             active_peers: HashSet::new(),
             lead_transferee: None,
             outbox: Vec::new(),
+            candidacy_suppressed: false,
+            closed_timestamp: 0,
+            peer_closed_timestamp: 0,
+            rng,
+            last_persisted_hard_state: HardState::default(),
+            last_persisted_log_index: 0,
+            pending_truncation: None,
+            local_snapshot: None,
+            pending_snapshot_to_apply: None,
+            pending_conf_index: 0,
+            pending_read_acks: Vec::new(),
+        }
+    }
+
+    /// Reconstructs a `RaftEngine` from persisted durable state (snapshot, hard state, and WAL entries).
+    pub fn from_persisted(
+        mut config: RaftConfig,
+        hard_state: HardState,
+        snapshot: Option<(SnapshotMeta, Vec<u8>)>,
+        entries: Vec<LogEntry>,
+    ) -> Self {
+        let (snap_index, snap_term, local_snapshot) = match snapshot {
+            Some((meta, data)) => {
+                if !meta.voters.is_empty() {
+                    config.peers = meta.voters.clone();
+                    config.learners = meta.learners.clone();
+                    config.witnesses = meta.witnesses.iter().copied().collect();
+                }
+                let idx = meta.last_included_index;
+                let term = meta.last_included_term;
+                (idx, term, Some((meta, data)))
+            }
+            None => (0, 0, None),
         };
 
-        if is_learner {
-            engine.role = Role::Follower;
+        let log = RaftLog::from_snapshot_and_entries(snap_index, snap_term, entries)
+            .unwrap_or_else(|_| {
+                let mut l = RaftLog::new();
+                if snap_index > 0 {
+                    l.install_snapshot(snap_index, snap_term);
+                }
+                l
+            });
+
+        let last_log_idx = log.last_index();
+        let restored_commit = hard_state.commit_index.max(snap_index).min(last_log_idx);
+        let restored_hs = HardState {
+            term: hard_state.term,
+            voted_for: hard_state.voted_for,
+            commit_index: restored_commit,
+        };
+
+        let mut engine = Self::new(config);
+        engine.current_term = restored_hs.term;
+        engine.voted_for = restored_hs.voted_for;
+        engine.log = log;
+        engine.commit_index = restored_commit;
+        engine.last_applied = snap_index;
+        engine.last_persisted_hard_state = restored_hs;
+        engine.last_persisted_log_index = last_log_idx;
+        engine.local_snapshot = local_snapshot;
+
+        if restored_commit > snap_index {
+            engine.apply_committed_conf_changes(snap_index, restored_commit);
         }
 
         engine
+    }
+
+    fn sample_election_timeout(rng: &mut ChaCha8Rng, election_tick: u64) -> u64 {
+        let base = election_tick.max(1);
+        let spread = election_tick.max(2);
+        base + rng.gen_range(0..spread)
+    }
+
+    fn reset_election_timeout(&mut self) {
+        self.election_elapsed = 0;
+        self.randomized_election_timeout =
+            Self::sample_election_timeout(&mut self.rng, self.config.election_tick);
     }
 
     /// Advances internal timers by one logical tick.
@@ -84,8 +185,12 @@ impl RaftEngine {
             Role::Follower | Role::PreCandidate | Role::Candidate => {
                 self.election_elapsed += 1;
                 if self.election_elapsed >= self.randomized_election_timeout {
-                    self.election_elapsed = 0;
-                    if !self.config.learners.contains(&self.config.id) {
+                    self.reset_election_timeout();
+                    let is_voter = self.config.peers.contains(&self.config.id);
+                    if is_voter
+                        && !self.config.learners.contains(&self.config.id)
+                        && !self.candidacy_suppressed
+                    {
                         if self.config.pre_vote_enabled {
                             self.campaign_pre_vote();
                         } else {
@@ -98,7 +203,7 @@ impl RaftEngine {
                 self.heartbeat_elapsed += 1;
                 if self.heartbeat_elapsed >= self.config.heartbeat_tick {
                     self.heartbeat_elapsed = 0;
-                    self.bcast_heartbeat();
+                    self.bcast_heartbeat(None);
                 }
 
                 if self.config.check_quorum {
@@ -168,22 +273,56 @@ impl RaftEngine {
             MessagePayload::AppendEntriesResponse {
                 success,
                 match_index,
+                conflict_term,
+                conflict_index,
             } => {
                 if self.role == Role::Leader && msg.term == self.current_term {
-                    self.handle_append_response(msg.from, success, match_index);
+                    self.handle_append_response(
+                        msg.from,
+                        success,
+                        match_index,
+                        conflict_term,
+                        conflict_index,
+                    );
                 }
             }
-            MessagePayload::HeartbeatRequest { commit_index } => {
-                self.handle_heartbeat_request(msg.from, msg.term, commit_index);
+            MessagePayload::HeartbeatRequest {
+                commit_index,
+                read_ctx,
+                closed_timestamp,
+            } => {
+                self.handle_heartbeat_request(
+                    msg.from,
+                    msg.term,
+                    commit_index,
+                    read_ctx,
+                    closed_timestamp,
+                );
             }
-            MessagePayload::HeartbeatResponse => {
-                if self.role == Role::Leader {
+            MessagePayload::HeartbeatResponse { read_ctx } => {
+                if self.role == Role::Leader && msg.term == self.current_term {
                     self.active_peers.insert(msg.from);
+                    if let Some(ctx) = read_ctx {
+                        self.pending_read_acks.push((ctx, msg.from));
+                    }
                 }
             }
             MessagePayload::TimeoutNow => {
-                if !self.config.learners.contains(&self.config.id) {
+                if self.config.peers.contains(&self.config.id)
+                    && !self.config.learners.contains(&self.config.id)
+                {
                     self.campaign_formal_vote();
+                }
+            }
+            MessagePayload::InstallSnapshotRequest { meta, data } => {
+                self.handle_install_snapshot(msg.from, msg.term, meta, data);
+            }
+            MessagePayload::InstallSnapshotResponse {
+                success,
+                last_included_index,
+            } => {
+                if self.role == Role::Leader && msg.term == self.current_term {
+                    self.handle_install_snapshot_response(msg.from, success, last_included_index);
                 }
             }
         }
@@ -202,13 +341,77 @@ impl RaftEngine {
         self.match_index.insert(self.config.id, new_index);
         self.next_index.insert(self.config.id, new_index + 1);
 
-        if self.config.peers.len() == 1 {
+        if self.is_single_voter_self() {
+            let old = self.commit_index;
             self.commit_index = new_index;
+            self.apply_committed_conf_changes(old, new_index);
         } else {
             self.bcast_append();
         }
 
         Ok(new_index)
+    }
+
+    /// Proposes a dynamic cluster membership change (single-server change at a time).
+    pub fn propose_conf_change(&mut self, change: ConfChange) -> Result<Index, &'static str> {
+        if self.role != Role::Leader {
+            return Err("not leader");
+        }
+        if self.pending_conf_index > self.commit_index {
+            return Err("pending configuration change already in progress");
+        }
+        self.validate_conf_change(&change)?;
+
+        let new_index = self.log.last_index() + 1;
+        let entry = LogEntry::new_configuration(self.current_term, new_index, &change);
+        let _ = self.log.append(vec![entry]);
+        self.pending_conf_index = new_index;
+
+        self.match_index.insert(self.config.id, new_index);
+        self.next_index.insert(self.config.id, new_index + 1);
+
+        if self.is_single_voter_self() {
+            let old = self.commit_index;
+            self.commit_index = new_index;
+            self.apply_committed_conf_changes(old, new_index);
+        } else {
+            self.bcast_append();
+        }
+
+        Ok(new_index)
+    }
+
+    /// Initiates a `ReadIndex` round by broadcasting a heartbeat carrying `read_ctx`.
+    /// Returns the leader's current `commit_index` at the time of the request.
+    pub fn request_read_index(&mut self, read_ctx: u64) -> Result<Index, &'static str> {
+        if self.role != Role::Leader {
+            return Err("not leader");
+        }
+        self.pending_read_acks.push((read_ctx, self.config.id));
+        if !self.is_single_voter_self() {
+            self.bcast_heartbeat(Some(read_ctx));
+        }
+        Ok(self.commit_index)
+    }
+
+    /// Registers a state-machine snapshot at `meta.last_included_index` and compacts the log up to it.
+    pub fn set_snapshot(&mut self, meta: SnapshotMeta, data: Vec<u8>) {
+        let idx = meta.last_included_index;
+        if idx > self.log.snapshot_index() && idx <= self.commit_index {
+            let _ = self.log.compact_to(idx);
+            if self.last_applied < idx {
+                self.last_applied = idx;
+            }
+            if self.last_persisted_log_index < idx {
+                self.last_persisted_log_index = idx;
+            }
+            self.local_snapshot = Some((meta, data));
+        }
+    }
+
+    /// Returns the currently cached snapshot metadata, if any.
+    pub fn snapshot_meta(&self) -> Option<&SnapshotMeta> {
+        self.local_snapshot.as_ref().map(|(m, _)| m)
     }
 
     /// Initiates a leadership transfer to the target node.
@@ -257,6 +460,62 @@ impl RaftEngine {
         }
     }
 
+    /// Produces a `Ready` batch containing all durable updates, committed entries, and outbound messages.
+    ///
+    /// Callers must persist `hard_state`, `truncated_after`, and `entries` before transmitting `messages`.
+    pub fn take_ready(&mut self) -> Ready {
+        let current_hs = self.hard_state();
+        let hard_state = if current_hs != self.last_persisted_hard_state {
+            self.last_persisted_hard_state = current_hs;
+            Some(current_hs)
+        } else {
+            None
+        };
+
+        let truncated_after = self.pending_truncation.take();
+
+        let last_idx = self.log.last_index();
+        let entries = if last_idx > self.last_persisted_log_index {
+            let start = self.last_persisted_log_index + 1;
+            let count = (last_idx - self.last_persisted_log_index) as usize;
+            let slice = self.log.slice(start, count);
+            self.last_persisted_log_index = last_idx;
+            slice
+        } else {
+            Vec::new()
+        };
+
+        let snapshot_to_apply = self.pending_snapshot_to_apply.take();
+        let committed_entries = self.drain_committed_entries();
+        let messages = self.take_outbox();
+        let read_acks = std::mem::take(&mut self.pending_read_acks);
+
+        Ready {
+            hard_state,
+            truncated_after,
+            entries,
+            snapshot_to_apply,
+            committed_entries,
+            messages,
+            read_acks,
+        }
+    }
+
+    fn is_single_voter_self(&self) -> bool {
+        self.config.peers.len() == 1 && self.config.peers[0] == self.config.id
+    }
+
+    fn truncate_log_after(&mut self, index: Index) {
+        self.log.truncate_after(index);
+        if index < self.last_persisted_log_index {
+            self.pending_truncation = Some(match self.pending_truncation {
+                Some(prev) => prev.min(index),
+                None => index,
+            });
+            self.last_persisted_log_index = index;
+        }
+    }
+
     fn campaign_pre_vote(&mut self) {
         self.role = Role::PreCandidate;
         self.leader_id = None;
@@ -275,7 +534,11 @@ impl RaftEngine {
             .filter(|&id| id != self.config.id)
             .collect();
 
-        if self.config.quorum_model.is_election_quorum(&self.pre_votes, &self.config.peers) {
+        if self
+            .config
+            .quorum_model
+            .is_election_quorum(&self.pre_votes, &self.config.peers)
+        {
             self.campaign_formal_vote();
             return;
         }
@@ -298,7 +561,7 @@ impl RaftEngine {
         self.current_term += 1;
         self.voted_for = Some(self.config.id);
         self.leader_id = None;
-        self.election_elapsed = 0;
+        self.reset_election_timeout();
         self.votes.clear();
         self.votes.insert(self.config.id);
 
@@ -313,7 +576,11 @@ impl RaftEngine {
             .filter(|&id| id != self.config.id)
             .collect();
 
-        if self.config.quorum_model.is_election_quorum(&self.votes, &self.config.peers) {
+        if self
+            .config
+            .quorum_model
+            .is_election_quorum(&self.votes, &self.config.peers)
+        {
             self.become_leader();
             return;
         }
@@ -349,16 +616,16 @@ impl RaftEngine {
             self.match_index.insert(learner, 0);
         }
 
-        self.match_index.insert(self.config.id, last_index);
-
         let noop_index = last_index + 1;
         let noop = LogEntry::new_noop(self.current_term, noop_index);
         let _ = self.log.append(vec![noop]);
         self.match_index.insert(self.config.id, noop_index);
         self.next_index.insert(self.config.id, noop_index + 1);
 
-        if self.config.peers.len() == 1 {
+        if self.is_single_voter_self() {
+            let old = self.commit_index;
             self.commit_index = noop_index;
+            self.apply_committed_conf_changes(old, noop_index);
         } else {
             self.bcast_append();
         }
@@ -371,10 +638,8 @@ impl RaftEngine {
             self.voted_for = None;
         }
         self.leader_id = leader_id;
-        self.election_elapsed = 0;
         self.heartbeat_elapsed = 0;
-        self.randomized_election_timeout =
-            self.config.election_tick + (self.config.id * 2) % (self.config.election_tick.max(2));
+        self.reset_election_timeout();
         self.lead_transferee = None;
         self.pre_votes.clear();
         self.votes.clear();
@@ -403,7 +668,11 @@ impl RaftEngine {
     fn handle_pre_vote_response(&mut self, from: NodeId, granted: bool) {
         if granted {
             self.pre_votes.insert(from);
-            if self.config.quorum_model.is_election_quorum(&self.pre_votes, &self.config.peers) {
+            if self
+                .config
+                .quorum_model
+                .is_election_quorum(&self.pre_votes, &self.config.peers)
+            {
                 self.campaign_formal_vote();
             }
         }
@@ -439,7 +708,11 @@ impl RaftEngine {
     fn handle_vote_response(&mut self, from: NodeId, granted: bool) {
         if granted {
             self.votes.insert(from);
-            if self.config.quorum_model.is_election_quorum(&self.votes, &self.config.peers) {
+            if self
+                .config
+                .quorum_model
+                .is_election_quorum(&self.votes, &self.config.peers)
+            {
                 self.become_leader();
             }
         }
@@ -461,7 +734,9 @@ impl RaftEngine {
                 term: self.current_term,
                 payload: MessagePayload::AppendEntriesResponse {
                     success: false,
-                    match_index: self.log.last_index(),
+                    match_index: 0,
+                    conflict_term: None,
+                    conflict_index: None,
                 },
             });
             return;
@@ -470,17 +745,56 @@ impl RaftEngine {
         self.become_follower(term, Some(from));
         self.election_elapsed = 0;
 
-        if prev_log_index > 0 {
+        let snap_idx = self.log.snapshot_index();
+        let last_in_req = entries.last().map(|e| e.index).unwrap_or(prev_log_index);
+
+        if prev_log_index < snap_idx {
+            if last_in_req <= snap_idx {
+                self.outbox.push(Message {
+                    from: self.config.id,
+                    to: from,
+                    term: self.current_term,
+                    payload: MessagePayload::AppendEntriesResponse {
+                        success: true,
+                        match_index: snap_idx,
+                        conflict_term: None,
+                        conflict_index: None,
+                    },
+                });
+                return;
+            }
+        } else if prev_log_index > 0 {
             match self.log.term_at(prev_log_index) {
                 Some(t) if t == prev_log_term => {}
-                _ => {
+                Some(conflict_t) => {
+                    let conflict_idx = self
+                        .log
+                        .first_index_of_term(conflict_t)
+                        .unwrap_or(prev_log_index)
+                        .max(snap_idx + 1);
                     self.outbox.push(Message {
                         from: self.config.id,
                         to: from,
                         term: self.current_term,
                         payload: MessagePayload::AppendEntriesResponse {
                             success: false,
-                            match_index: self.log.last_index(),
+                            match_index: 0,
+                            conflict_term: Some(conflict_t),
+                            conflict_index: Some(conflict_idx),
+                        },
+                    });
+                    return;
+                }
+                None => {
+                    self.outbox.push(Message {
+                        from: self.config.id,
+                        to: from,
+                        term: self.current_term,
+                        payload: MessagePayload::AppendEntriesResponse {
+                            success: false,
+                            match_index: 0,
+                            conflict_term: None,
+                            conflict_index: Some(self.log.last_index() + 1),
                         },
                     });
                     return;
@@ -491,13 +805,16 @@ impl RaftEngine {
         let is_witness = self.config.witnesses.contains(&self.config.id);
 
         for mut entry in entries {
-            if is_witness && entry.entry_type == crate::types::EntryType::Normal {
+            if entry.index <= snap_idx {
+                continue;
+            }
+            if is_witness && entry.entry_type == EntryType::Normal {
                 entry.data.clear();
             }
 
             if let Some(existing_term) = self.log.term_at(entry.index) {
                 if existing_term != entry.term {
-                    self.log.truncate_after(entry.index - 1);
+                    self.truncate_log_after(entry.index - 1);
                     let _ = self.log.append(vec![entry]);
                 }
             } else {
@@ -505,8 +822,15 @@ impl RaftEngine {
             }
         }
 
+        let matched_index = last_in_req.min(self.log.last_index()).max(snap_idx);
+
         if leader_commit > self.commit_index {
-            self.commit_index = leader_commit.min(self.log.last_index());
+            let old_commit = self.commit_index;
+            let new_commit = leader_commit.min(matched_index).max(old_commit);
+            if new_commit > old_commit {
+                self.commit_index = new_commit;
+                self.apply_committed_conf_changes(old_commit, new_commit);
+            }
         }
 
         self.outbox.push(Message {
@@ -515,39 +839,96 @@ impl RaftEngine {
             term: self.current_term,
             payload: MessagePayload::AppendEntriesResponse {
                 success: true,
-                match_index: self.log.last_index(),
+                match_index: matched_index,
+                conflict_term: None,
+                conflict_index: None,
             },
         });
     }
 
-    fn handle_append_response(&mut self, from: NodeId, success: bool, match_index: Index) {
+    fn handle_append_response(
+        &mut self,
+        from: NodeId,
+        success: bool,
+        match_index: Index,
+        conflict_term: Option<Term>,
+        conflict_index: Option<Index>,
+    ) {
         self.active_peers.insert(from);
 
         if success {
-            self.match_index.insert(from, match_index);
-            self.next_index.insert(from, match_index + 1);
+            let prev_match = self.match_index.get(&from).copied().unwrap_or(0);
+            let new_match = prev_match.max(match_index);
+            self.match_index.insert(from, new_match);
+
+            let prev_next = self.next_index.get(&from).copied().unwrap_or(1);
+            self.next_index.insert(from, prev_next.max(new_match + 1));
+
             self.maybe_advance_commit_index();
 
-            if let Some(target) = self.lead_transferee {
-                if target == from && match_index >= self.log.last_index() {
-                    self.send_timeout_now(target);
-                }
+            if let Some(target) = self.lead_transferee
+                && target == from
+                && new_match >= self.log.last_index()
+            {
+                self.send_timeout_now(target);
             }
         } else {
-            let next = self.next_index.entry(from).or_insert(1);
-            if *next > 1 {
-                *next -= 1;
-            }
+            let prev_next = self.next_index.get(&from).copied().unwrap_or(1);
+            let floor = self.match_index.get(&from).copied().unwrap_or(0) + 1;
+
+            let candidate = if let Some(ct) = conflict_term {
+                if let Some(last_of_ct) = self.log.last_index_of_term(ct) {
+                    last_of_ct + 1
+                } else {
+                    conflict_index.unwrap_or(1)
+                }
+            } else if let Some(ci) = conflict_index {
+                ci
+            } else {
+                prev_next.saturating_sub(1)
+            };
+
+            let new_next = if prev_next > floor {
+                candidate.min(prev_next - 1).max(floor).max(1)
+            } else {
+                floor.max(1)
+            };
+            self.next_index.insert(from, new_next);
             self.send_append_to(from);
         }
     }
 
-    fn handle_heartbeat_request(&mut self, from: NodeId, term: Term, commit_index: Index) {
-        if term >= self.current_term {
-            self.become_follower(term, Some(from));
-            self.election_elapsed = 0;
-            if commit_index > self.commit_index {
-                self.commit_index = commit_index.min(self.log.last_index());
+    fn handle_heartbeat_request(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        commit_index: Index,
+        read_ctx: Option<u64>,
+        closed_timestamp: u64,
+    ) {
+        if term < self.current_term {
+            self.outbox.push(Message {
+                from: self.config.id,
+                to: from,
+                term: self.current_term,
+                payload: MessagePayload::HeartbeatResponse { read_ctx },
+            });
+            return;
+        }
+
+        self.become_follower(term, Some(from));
+        self.election_elapsed = 0;
+
+        if closed_timestamp > self.peer_closed_timestamp {
+            self.peer_closed_timestamp = closed_timestamp;
+        }
+
+        if commit_index > self.commit_index {
+            let old_commit = self.commit_index;
+            let new_commit = commit_index.min(self.log.last_index()).max(old_commit);
+            if new_commit > old_commit {
+                self.commit_index = new_commit;
+                self.apply_committed_conf_changes(old_commit, new_commit);
             }
         }
 
@@ -555,25 +936,188 @@ impl RaftEngine {
             from: self.config.id,
             to: from,
             term: self.current_term,
-            payload: MessagePayload::HeartbeatResponse,
+            payload: MessagePayload::HeartbeatResponse { read_ctx },
         });
+    }
+
+    fn handle_install_snapshot(
+        &mut self,
+        from: NodeId,
+        term: Term,
+        meta: SnapshotMeta,
+        data: Vec<u8>,
+    ) {
+        if term < self.current_term {
+            self.outbox.push(Message {
+                from: self.config.id,
+                to: from,
+                term: self.current_term,
+                payload: MessagePayload::InstallSnapshotResponse {
+                    success: false,
+                    last_included_index: self.log.snapshot_index(),
+                },
+            });
+            return;
+        }
+
+        self.become_follower(term, Some(from));
+        self.election_elapsed = 0;
+
+        if meta.last_included_index <= self.commit_index {
+            self.outbox.push(Message {
+                from: self.config.id,
+                to: from,
+                term: self.current_term,
+                payload: MessagePayload::InstallSnapshotResponse {
+                    success: true,
+                    last_included_index: self.commit_index,
+                },
+            });
+            return;
+        }
+
+        let snap_idx = meta.last_included_index;
+        let snap_term = meta.last_included_term;
+
+        self.log.install_snapshot(snap_idx, snap_term);
+        self.commit_index = snap_idx;
+        self.last_applied = snap_idx;
+        self.last_persisted_log_index = snap_idx;
+        self.pending_truncation = Some(snap_idx);
+
+        if !meta.voters.is_empty() {
+            self.config.peers = meta.voters.clone();
+            self.config.learners = meta.learners.clone();
+            self.config.witnesses = meta.witnesses.iter().copied().collect();
+        }
+
+        self.local_snapshot = Some((meta.clone(), data.clone()));
+        self.pending_snapshot_to_apply = Some((meta, data));
+
+        self.outbox.push(Message {
+            from: self.config.id,
+            to: from,
+            term: self.current_term,
+            payload: MessagePayload::InstallSnapshotResponse {
+                success: true,
+                last_included_index: snap_idx,
+            },
+        });
+    }
+
+    fn handle_install_snapshot_response(
+        &mut self,
+        from: NodeId,
+        success: bool,
+        last_included_index: Index,
+    ) {
+        self.active_peers.insert(from);
+        if success {
+            let prev_match = self.match_index.get(&from).copied().unwrap_or(0);
+            let new_match = prev_match.max(last_included_index);
+            self.match_index.insert(from, new_match);
+            let prev_next = self.next_index.get(&from).copied().unwrap_or(1);
+            let new_next = prev_next.max(new_match + 1);
+            self.next_index.insert(from, new_next);
+            self.maybe_advance_commit_index();
+            if self.role == Role::Leader && new_next <= self.log.last_index() {
+                self.send_append_to(from);
+            }
+        }
     }
 
     fn maybe_advance_commit_index(&mut self) {
         let last_log_index = self.log.last_index();
         for candidate_idx in ((self.commit_index + 1)..=last_log_index).rev() {
-            if let Some(t) = self.log.term_at(candidate_idx) {
-                if t == self.current_term {
-                    let mut acks = HashSet::new();
-                    for &peer in &self.config.peers {
-                        if self.match_index.get(&peer).copied().unwrap_or(0) >= candidate_idx {
-                            acks.insert(peer);
+            if let Some(t) = self.log.term_at(candidate_idx)
+                && t == self.current_term
+            {
+                let mut acks = HashSet::new();
+                for &peer in &self.config.peers {
+                    if self.match_index.get(&peer).copied().unwrap_or(0) >= candidate_idx {
+                        acks.insert(peer);
+                    }
+                }
+                if self
+                    .config
+                    .quorum_model
+                    .is_write_quorum(&acks, &self.config.peers)
+                {
+                    let old_commit = self.commit_index;
+                    self.commit_index = candidate_idx;
+                    if self.role == Role::Leader {
+                        self.bcast_append();
+                    }
+                    self.apply_committed_conf_changes(old_commit, candidate_idx);
+                    break;
+                }
+            }
+        }
+    }
+
+    fn validate_conf_change(&self, change: &ConfChange) -> Result<(), &'static str> {
+        let mut simulated_peers = self.config.peers.clone();
+        match change.kind {
+            ConfChangeKind::AddLearner => return Ok(()),
+            ConfChangeKind::PromoteVoter | ConfChangeKind::AddVoter => {
+                if !simulated_peers.contains(&change.node_id) {
+                    simulated_peers.push(change.node_id);
+                }
+            }
+            ConfChangeKind::RemoveNode => {
+                simulated_peers.retain(|&id| id != change.node_id);
+            }
+        }
+        if simulated_peers.is_empty() {
+            return Err("cannot remove last voter from cluster");
+        }
+        self.config
+            .quorum_model
+            .validate(&simulated_peers)
+            .map_err(|_| "configuration change violates quorum model")
+    }
+
+    fn apply_committed_conf_changes(&mut self, old_commit: Index, new_commit: Index) {
+        for idx in (old_commit + 1)..=new_commit {
+            let change_opt = match self.log.entry_at(idx) {
+                Some(entry) if entry.entry_type == EntryType::Configuration => {
+                    serde_json::from_slice::<ConfChange>(&entry.data).ok()
+                }
+                _ => None,
+            };
+
+            if let Some(change) = change_opt {
+                match change.kind {
+                    ConfChangeKind::AddLearner => {
+                        if !self.config.peers.contains(&change.node_id)
+                            && !self.config.learners.contains(&change.node_id)
+                        {
+                            self.config.learners.push(change.node_id);
+                            let last = self.log.last_index();
+                            self.next_index.entry(change.node_id).or_insert(last + 1);
+                            self.match_index.entry(change.node_id).or_insert(0);
                         }
                     }
-                    if self.config.quorum_model.is_write_quorum(&acks, &self.config.peers) {
-                        self.commit_index = candidate_idx;
-                        self.bcast_append();
-                        break;
+                    ConfChangeKind::PromoteVoter | ConfChangeKind::AddVoter => {
+                        self.config.learners.retain(|&id| id != change.node_id);
+                        if !self.config.peers.contains(&change.node_id) {
+                            self.config.peers.push(change.node_id);
+                            let last = self.log.last_index();
+                            self.next_index.entry(change.node_id).or_insert(last + 1);
+                            self.match_index.entry(change.node_id).or_insert(0);
+                        }
+                    }
+                    ConfChangeKind::RemoveNode => {
+                        self.config.peers.retain(|&id| id != change.node_id);
+                        self.config.learners.retain(|&id| id != change.node_id);
+                        self.config.witnesses.remove(&change.node_id);
+                        self.next_index.remove(&change.node_id);
+                        self.match_index.remove(&change.node_id);
+                        self.active_peers.remove(&change.node_id);
+
+                        if change.node_id == self.config.id && self.role == Role::Leader {
+                            self.become_follower(self.current_term, None);
+                        }
                     }
                 }
             }
@@ -596,10 +1140,27 @@ impl RaftEngine {
     }
 
     fn send_append_to(&mut self, to: NodeId) {
-        let next = self.next_index.get(&to).copied().unwrap_or(1);
-        let prev_log_index = next - 1;
+        let next = self.next_index.get(&to).copied().unwrap_or(1).max(1);
+        let snap_idx = self.log.snapshot_index();
+
+        if next <= snap_idx
+            && let Some((meta, data)) = &self.local_snapshot
+        {
+            self.outbox.push(Message {
+                from: self.config.id,
+                to,
+                term: self.current_term,
+                payload: MessagePayload::InstallSnapshotRequest {
+                    meta: meta.clone(),
+                    data: data.clone(),
+                },
+            });
+            return;
+        }
+
+        let prev_log_index = (next - 1).max(snap_idx);
         let prev_log_term = self.log.term_at(prev_log_index).unwrap_or(0);
-        let entries = self.log.slice(next, 100);
+        let entries = self.log.slice(prev_log_index + 1, 100);
 
         self.outbox.push(Message {
             from: self.config.id,
@@ -614,7 +1175,7 @@ impl RaftEngine {
         });
     }
 
-    fn bcast_heartbeat(&mut self) {
+    fn bcast_heartbeat(&mut self, read_ctx: Option<u64>) {
         let peers: Vec<NodeId> = self
             .config
             .peers
@@ -631,6 +1192,8 @@ impl RaftEngine {
                 term: self.current_term,
                 payload: MessagePayload::HeartbeatRequest {
                     commit_index: self.commit_index,
+                    read_ctx,
+                    closed_timestamp: self.closed_timestamp,
                 },
             });
         }

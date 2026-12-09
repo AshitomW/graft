@@ -1,6 +1,6 @@
 //! Multi-group Raft instance state and quiescence tracking.
 
-use graft_core::RaftEngine;
+use graft_core::{RaftEngine, Role};
 
 /// Unique group identifier.
 pub type GroupId = u64;
@@ -37,7 +37,8 @@ impl GroupState {
         }
     }
 
-    /// Advances logical tick, transitioning to quiescent if idle threshold is met.
+    /// Advances logical tick, transitioning to quiescent if idle threshold is met
+    /// and no election, uncommitted writes, or leadership transfer are in flight.
     pub fn tick(&mut self) -> bool {
         if self.status == GroupStatus::Quiescent {
             return false;
@@ -46,7 +47,12 @@ impl GroupState {
         self.engine.tick();
         self.idle_ticks += 1;
 
-        if self.idle_ticks >= self.max_idle_ticks {
+        let stable_role = matches!(self.engine.role, Role::Leader | Role::Follower);
+        let no_pending_commits = self.engine.commit_index >= self.engine.log.last_index();
+        let no_transfer = self.engine.lead_transferee.is_none();
+
+        if self.idle_ticks >= self.max_idle_ticks && stable_role && no_pending_commits && no_transfer
+        {
             self.status = GroupStatus::Quiescent;
         }
 

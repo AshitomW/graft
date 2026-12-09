@@ -42,9 +42,10 @@ pub enum ReplicaRole {
 }
 
 /// Flexible quorum specification.
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub enum QuorumModel {
     /// Classical simple majority: size > N / 2.
+    #[default]
     Majority,
     /// Flexible quorum with separate write and election/read sizes satisfying Q_w + Q_r > N.
     Flexible {
@@ -115,11 +116,5 @@ impl QuorumModel {
             QuorumModel::Majority => valid_votes > n / 2,
             QuorumModel::Flexible { read_quorum, .. } => valid_votes >= read_quorum,
         }
-    }
-}
-
-impl Default for QuorumModel {
-    fn default() -> Self {
-        QuorumModel::Majority
     }
 }

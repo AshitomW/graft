@@ -1,8 +1,10 @@
-//! Standalone production-ready consensus server and async TCP transport.
+//! Standalone production-ready consensus server, state machine trait, and async TCP transport.
 #![forbid(unsafe_code)]
 
 pub mod server;
+pub mod state_machine;
 pub mod transport;
 
 pub use server::{GraftServer, ServerError};
-pub use transport::{TcpTransport, TransportError};
+pub use state_machine::{KvStateMachine, StateMachine};
+pub use transport::{TcpTransport, TransportError, WireMessage};

@@ -47,15 +47,15 @@ impl LeaseManager {
 
     /// Checks if the lease is currently valid at `current_time`.
     pub fn is_valid_at(&self, current_time: Duration) -> bool {
-        if let Some(granted) = self.granted_at {
-            if current_time >= granted {
-                let elapsed = current_time - granted;
-                let safe_duration = self
-                    .config
-                    .lease_duration
-                    .saturating_sub(self.config.clock_drift_guard);
-                return elapsed < safe_duration;
-            }
+        if let Some(granted) = self.granted_at
+            && current_time >= granted
+        {
+            let elapsed = current_time - granted;
+            let safe_duration = self
+                .config
+                .lease_duration
+                .saturating_sub(self.config.clock_drift_guard);
+            return elapsed < safe_duration;
         }
         false
     }

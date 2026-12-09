@@ -1,7 +1,7 @@
 //! Multi-group message router and tick coordinator.
 
 use std::collections::{BTreeMap, HashMap};
-use graft_core::{Index, Message, NodeId, RaftEngine};
+use graft_core::{ConfChange, Index, Message, MessagePayload, NodeId, RaftEngine};
 use crate::coalesced::CoalescedBatch;
 use crate::group::{GroupId, GroupState, GroupStatus};
 
@@ -24,10 +24,34 @@ impl MultiGroupRouter {
             .insert(group_id, GroupState::new(engine, max_idle_ticks));
     }
 
-    /// Routes an incoming message to the specified group, waking it if quiescent.
+    /// Removes and returns a registered consensus group, if present.
+    pub fn remove_group(&mut self, group_id: GroupId) -> Option<GroupState> {
+        self.groups.remove(&group_id)
+    }
+
+    /// Routes an incoming message to the specified group, waking it on state-changing messages.
     pub fn step(&mut self, group_id: GroupId, msg: Message) -> Result<(), &'static str> {
         let group = self.groups.get_mut(&group_id).ok_or("group not found")?;
-        group.wake();
+        let should_wake = match &msg.payload {
+            MessagePayload::HeartbeatResponse { read_ctx } => read_ctx.is_some(),
+            MessagePayload::HeartbeatRequest {
+                commit_index,
+                read_ctx,
+                ..
+            } => read_ctx.is_some() || *commit_index > group.engine.commit_index,
+            MessagePayload::AppendEntriesResponse { .. } => {
+                group.engine.commit_index < group.engine.log.last_index()
+            }
+            MessagePayload::AppendEntriesRequest {
+                entries,
+                leader_commit,
+                ..
+            } => !entries.is_empty() || *leader_commit > group.engine.commit_index,
+            _ => true,
+        };
+        if should_wake {
+            group.wake();
+        }
         group.engine.step(msg);
         Ok(())
     }
@@ -37,6 +61,38 @@ impl MultiGroupRouter {
         let group = self.groups.get_mut(&group_id).ok_or("group not found")?;
         group.wake();
         group.engine.propose(data)
+    }
+
+    /// Submits a configuration change proposal to the specified group, waking it if quiescent.
+    pub fn propose_conf_change(
+        &mut self,
+        group_id: GroupId,
+        change: ConfChange,
+    ) -> Result<Index, &'static str> {
+        let group = self.groups.get_mut(&group_id).ok_or("group not found")?;
+        group.wake();
+        group.engine.propose_conf_change(change)
+    }
+
+    /// Advances logical tick across all active groups without draining outboxes.
+    pub fn tick_only(&mut self) {
+        for group in self.groups.values_mut() {
+            group.tick();
+        }
+    }
+
+    /// Drains outboxes from all groups and coalesces messages by target physical node.
+    pub fn collect_batches(&mut self) -> Vec<CoalescedBatch> {
+        let mut node_batches: HashMap<NodeId, CoalescedBatch> = HashMap::new();
+        for (&group_id, group) in self.groups.iter_mut() {
+            for msg in group.engine.take_outbox() {
+                node_batches
+                    .entry(msg.to)
+                    .or_insert_with(|| CoalescedBatch::new(msg.to))
+                    .push(group_id, msg);
+            }
+        }
+        node_batches.into_values().collect()
     }
 
     /// Advances logical tick across all groups and returns coalesced network message batches.
@@ -58,9 +114,29 @@ impl MultiGroupRouter {
         node_batches.into_values().collect()
     }
 
+    /// Returns all registered group identifiers in deterministic order.
+    pub fn group_ids(&self) -> Vec<GroupId> {
+        self.groups.keys().copied().collect()
+    }
+
     /// Returns the current activity status of a group.
     pub fn group_status(&self, group_id: GroupId) -> Option<GroupStatus> {
         self.groups.get(&group_id).map(|g| g.status)
+    }
+
+    /// Returns an immutable reference to a group's state container.
+    pub fn group(&self, group_id: GroupId) -> Option<&GroupState> {
+        self.groups.get(&group_id)
+    }
+
+    /// Returns a mutable reference to a group's state container.
+    pub fn group_mut(&mut self, group_id: GroupId) -> Option<&mut GroupState> {
+        self.groups.get_mut(&group_id)
+    }
+
+    /// Returns an immutable reference to an internal engine.
+    pub fn engine(&self, group_id: GroupId) -> Option<&RaftEngine> {
+        self.groups.get(&group_id).map(|g| &g.engine)
     }
 
     /// Returns a mutable reference to an internal engine.

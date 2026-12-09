@@ -72,11 +72,11 @@ impl SimDisk {
 
     /// Simulates a crash and restart, discarding un-flushed writes.
     pub fn crash_and_restart(&mut self) {
-        if self.torn_write_on_crash {
-            if let Some((k, mut v)) = self.unflushed.pop_first() {
-                v.truncate(v.len() / 2);
-                self.persisted.insert(k, v);
-            }
+        if self.torn_write_on_crash
+            && let Some((k, mut v)) = self.unflushed.pop_first()
+        {
+            v.truncate(v.len() / 2);
+            self.persisted.insert(k, v);
         }
         self.unflushed.clear();
         self.fail_next_sync = false;

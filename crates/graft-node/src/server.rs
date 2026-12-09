@@ -1,18 +1,28 @@
-//! Production-grade consensus node server orchestrating transport, storage, health, and state machine.
+//! Production-grade consensus node server orchestrating multi-group routing,
+//! coalesced TCP transport, crash-safe WAL + snapshots, disk-backed CAS,
+//! linearizable/follower reads, dynamic membership, and health-aware leadership.
 
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::path::Path;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::Arc;
-use std::time::Instant;
+use std::time::{Duration, Instant};
 use thiserror::Error;
-use tokio::sync::Mutex;
-use graft_blob::PayloadManager;
-use graft_core::{CommitApplyPipeline, Index, NodeId, RaftConfig, RaftEngine, Role};
+use tokio::sync::{oneshot, Mutex};
+use graft_blob::{BlobDigest, BlobError, BlobStore, DiskCasStore, PayloadManager};
+use graft_core::{
+    CommitApplyPipeline, ConfChange, EntryType, Index, LogEntry, NodeId, QuorumModel, RaftConfig,
+    RaftEngine, Role, SnapshotMeta,
+};
 use graft_health::{HealthMonitor, HealthSignal, HealthThresholds, MonitorConfig};
-use graft_storage::SharedWal;
-use crate::transport::{TcpTransport, TransportError};
+use graft_multigroup::{
+    GroupId, GroupStatus, MetadataRouter, MultiGroupRouter,
+};
+use graft_reads::{ClosedTimestampManager, LeaseConfig, LeaseManager, ReadIndexManager};
+use graft_storage::{SharedWal, SnapshotError, SnapshotStore, WalError};
+use crate::state_machine::{KvStateMachine, StateMachine};
+use crate::transport::{TcpTransport, TransportError, WireMessage};
 
 /// Server runtime errors.
 #[derive(Debug, Error)]
@@ -25,30 +35,93 @@ pub enum ServerError {
     Transport(#[from] TransportError),
     /// WAL storage error.
     #[error("storage error: {0}")]
-    Storage(#[from] graft_storage::WalError),
+    Storage(#[from] WalError),
+    /// Snapshot store error.
+    #[error("snapshot error: {0}")]
+    Snapshot(#[from] SnapshotError),
+    /// Out-of-band blob store error.
+    #[error("blob error: {0}")]
+    Blob(#[from] BlobError),
     /// Node is not the current leader.
-    #[error("not current leader")]
-    NotLeader,
+    #[error("not current leader (hint: {leader_hint:?})")]
+    NotLeader {
+        /// Known current leader ID, if any.
+        leader_hint: Option<NodeId>,
+    },
+    /// Specified consensus group is not hosted on this node.
+    #[error("group {0} not found")]
+    GroupNotFound(GroupId),
+    /// Configuration change rejected.
+    #[error("configuration change failed: {0}")]
+    ConfChange(String),
+    /// Linearizable or follower read could not be satisfied.
+    #[error("read failed: {0}")]
+    ReadFailed(String),
+    /// Operation timed out waiting for consensus or peer acknowledgments.
+    #[error("operation timed out")]
+    Timeout,
 }
 
-/// Standalone consensus node server instance.
+struct GroupRuntime {
+    state_machine: Box<dyn StateMachine>,
+    pipeline: CommitApplyPipeline,
+    applied_index: Index,
+    blocked_tail: VecDeque<LogEntry>,
+    requested_blobs: HashSet<BlobDigest>,
+    read_index: ReadIndexManager,
+    lease: LeaseManager,
+    closed_ts: ClosedTimestampManager,
+    pending_proposals: HashMap<Index, oneshot::Sender<Result<Vec<u8>, ServerError>>>,
+    pending_reads: HashMap<u64, oneshot::Sender<Result<(), ServerError>>>,
+}
+
+impl GroupRuntime {
+    fn new(state_machine: Box<dyn StateMachine>, applied_index: Index) -> Self {
+        Self {
+            state_machine,
+            pipeline: CommitApplyPipeline::new(applied_index, 5000),
+            applied_index,
+            blocked_tail: VecDeque::new(),
+            requested_blobs: HashSet::new(),
+            read_index: ReadIndexManager::new(),
+            lease: LeaseManager::new(LeaseConfig::default()),
+            closed_ts: ClosedTimestampManager::new(),
+            pending_proposals: HashMap::new(),
+            pending_reads: HashMap::new(),
+        }
+    }
+}
+
+struct BlobPutWaiter {
+    acks: HashSet<NodeId>,
+    needed_acks: usize,
+    notify: Option<oneshot::Sender<Result<(), ServerError>>>,
+}
+
+/// Standalone multi-group consensus node server instance.
 pub struct GraftServer {
     /// Node unique identifier.
     pub id: NodeId,
-    engine: RaftEngine,
+    router: MultiGroupRouter,
+    groups: HashMap<GroupId, GroupRuntime>,
+    metadata: MetadataRouter,
     wal: SharedWal,
-    last_persisted: Index,
+    snapshots: SnapshotStore,
+    payloads: PayloadManager<DiskCasStore>,
     health: HealthMonitor,
+    last_local_signal: Option<HealthSignal>,
     transport: TcpTransport,
-    payloads: PayloadManager,
-    pipeline: CommitApplyPipeline,
     peer_addresses: HashMap<NodeId, SocketAddr>,
-    state_machine: HashMap<Vec<u8>, Vec<u8>>,
     running: Arc<AtomicBool>,
+    snapshot_interval: u64,
+    start_instant: Instant,
+    tick_counter: u64,
+    next_req_id: AtomicU64,
+    pending_blob_puts: HashMap<u64, BlobPutWaiter>,
 }
 
 impl GraftServer {
-    /// Instantiates and initializes a new server.
+    /// Instantiates and initializes a new server with a default KV state machine on group 1.
     pub async fn start<P: AsRef<Path>>(
         config: RaftConfig,
         wal_path: P,
@@ -59,48 +132,83 @@ impl GraftServer {
         Self::start_with_listener(config, wal_path, listener, peer_addresses)
     }
 
-    /// Instantiates a server from an already-bound TCP listener.
+    /// Instantiates a server from an already-bound TCP listener with a default KV state machine on group 1.
     pub fn start_with_listener<P: AsRef<Path>>(
         config: RaftConfig,
         wal_path: P,
         listener: tokio::net::TcpListener,
         peer_addresses: HashMap<NodeId, SocketAddr>,
     ) -> Result<Arc<Mutex<Self>>, ServerError> {
-        let id = config.id;
-        let wal = SharedWal::open(wal_path)?;
-        let mut engine = RaftEngine::new(config);
+        Self::start_with_state_machine(
+            config,
+            wal_path,
+            listener,
+            peer_addresses,
+            |_| Box::new(KvStateMachine::new()),
+        )
+    }
 
-        let recovered = wal.read_group(1);
-        let mut last_persisted = 0;
-        if !recovered.is_empty() {
-            last_persisted = recovered.last().unwrap().index;
-            let _ = engine.log.append(recovered);
-        }
+    /// Instantiates a server with a custom `StateMachine` factory per group.
+    pub fn start_with_state_machine<P, F>(
+        config: RaftConfig,
+        wal_path: P,
+        listener: tokio::net::TcpListener,
+        peer_addresses: HashMap<NodeId, SocketAddr>,
+        mut sm_factory: F,
+    ) -> Result<Arc<Mutex<Self>>, ServerError>
+    where
+        P: AsRef<Path>,
+        F: FnMut(GroupId) -> Box<dyn StateMachine>,
+    {
+        let id = config.id;
+        let wal_p = wal_path.as_ref();
+        let wal = if wal_p.is_dir() {
+            SharedWal::open_dir(wal_p, 4 * 1024 * 1024)?
+        } else {
+            SharedWal::open(wal_p)?
+        };
+
+        let snap_dir = Self::companion_dir(wal_p, "snapshots");
+        let blob_dir = Self::companion_dir(wal_p, "blobs");
+        let snapshots = SnapshotStore::open(snap_dir)?;
+        let cas = DiskCasStore::open(blob_dir)?;
+        let payloads = PayloadManager::with_store(64 * 1024, cas);
 
         let health = HealthMonitor::new(id, MonitorConfig::default(), HealthThresholds::default());
         let (transport, mut inbound_rx) = TcpTransport::from_listener(listener)?;
-        let payloads = PayloadManager::new(64 * 1024);
-        let pipeline = CommitApplyPipeline::new(0, 5000);
         let running = Arc::new(AtomicBool::new(true));
 
-        let server = Arc::new(Mutex::new(Self {
+        let initial_peers = config.peers.clone();
+        let mut server_inner = Self {
             id,
-            engine,
+            router: MultiGroupRouter::new(),
+            groups: HashMap::new(),
+            metadata: MetadataRouter::new_with_root(1, initial_peers),
             wal,
-            last_persisted,
-            health,
-            transport,
+            snapshots,
             payloads,
-            pipeline,
+            health,
+            last_local_signal: None,
+            transport,
             peer_addresses,
-            state_machine: HashMap::new(),
             running: running.clone(),
-        }));
+            snapshot_interval: 500,
+            start_instant: Instant::now(),
+            tick_counter: 0,
+            next_req_id: AtomicU64::new(1),
+            pending_blob_puts: HashMap::new(),
+        };
+
+        let sm = sm_factory(1);
+        server_inner.recover_and_register_group(1, config, 50, sm)?;
+
+        let server = Arc::new(Mutex::new(server_inner));
 
         let loop_server = server.clone();
         let loop_running = running.clone();
         tokio::spawn(async move {
-            let mut ticker = tokio::time::interval(tokio::time::Duration::from_millis(20));
+            let mut ticker = tokio::time::interval(Duration::from_millis(20));
+            ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
             while loop_running.load(Ordering::Relaxed) {
                 ticker.tick().await;
                 let mut s = loop_server.lock().await;
@@ -111,58 +219,518 @@ impl GraftServer {
         let rx_server = server.clone();
         let rx_running = running.clone();
         tokio::spawn(async move {
-            while let Some(msg) = inbound_rx.recv().await {
+            while let Some(wire_msg) = inbound_rx.recv().await {
                 if !rx_running.load(Ordering::Relaxed) {
                     break;
                 }
                 let mut s = rx_server.lock().await;
-                s.engine.step(msg);
-                s.flush_and_send().await;
+                s.handle_wire_message(wire_msg).await;
             }
         });
 
         Ok(server)
     }
 
-    /// Submits a key-value write proposal through this server.
-    pub async fn propose_kv(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<Index, ServerError> {
-        if self.engine.role != Role::Leader {
-            return Err(ServerError::NotLeader);
+    fn companion_dir(wal_path: &Path, suffix: &str) -> PathBuf {
+        if wal_path.is_dir() {
+            wal_path.join(suffix)
+        } else {
+            PathBuf::from(format!("{}.{suffix}", wal_path.display()))
+        }
+    }
+
+    fn recover_and_register_group(
+        &mut self,
+        group_id: GroupId,
+        config: RaftConfig,
+        max_idle_ticks: u64,
+        mut sm: Box<dyn StateMachine>,
+    ) -> Result<(), ServerError> {
+        let snap = self.snapshots.load_latest_snapshot(group_id)?;
+        let snap_index = if let Some((ref meta, ref data)) = snap {
+            sm.restore(data)
+                .map_err(|e| ServerError::ReadFailed(format!("snapshot restore failed: {e}")))?;
+            meta.last_included_index
+        } else {
+            0
+        };
+
+        let hs = self.wal.read_hard_state(group_id).unwrap_or_default();
+        let wal_entries = self.wal.read_group(group_id);
+        let mut engine = RaftEngine::from_persisted(config, hs, snap, wal_entries);
+
+        let committed = engine.drain_committed_entries();
+        let mut applied_index = snap_index;
+        for entry in committed {
+            if entry.entry_type == EntryType::Normal
+                && let Ok(resolved) = self.payloads.resolve_entry(&entry.data)
+            {
+                sm.apply(&resolved);
+            }
+            applied_index = entry.index;
         }
 
-        let mut raw = Vec::with_capacity(8 + key.len() + value.len());
-        raw.extend_from_slice(&(key.len() as u32).to_be_bytes());
-        raw.extend_from_slice(&key);
-        raw.extend_from_slice(&value);
+        self.router.add_group(group_id, engine, max_idle_ticks);
+        self.groups
+            .insert(group_id, GroupRuntime::new(sm, applied_index));
+        Ok(())
+    }
 
-        let prepared = self.payloads.prepare_proposal(raw);
+    /// Registers an additional consensus group on this server with a KV state machine.
+    pub fn add_group(
+        &mut self,
+        group_id: GroupId,
+        config: RaftConfig,
+        max_idle_ticks: u64,
+    ) -> Result<(), ServerError> {
+        self.add_group_with_state_machine(
+            group_id,
+            config,
+            max_idle_ticks,
+            Box::new(KvStateMachine::new()),
+        )
+    }
+
+    /// Registers an additional consensus group with a custom `StateMachine`.
+    pub fn add_group_with_state_machine(
+        &mut self,
+        group_id: GroupId,
+        config: RaftConfig,
+        max_idle_ticks: u64,
+        sm: Box<dyn StateMachine>,
+    ) -> Result<(), ServerError> {
+        self.recover_and_register_group(group_id, config, max_idle_ticks, sm)
+    }
+
+    /// Registers or updates the TCP socket address of a peer node.
+    pub fn set_peer_address(&mut self, node_id: NodeId, addr: SocketAddr) {
+        self.peer_addresses.insert(node_id, addr);
+    }
+
+    /// Sets how many applied entries elapse between automatic snapshots for each group.
+    pub fn set_snapshot_interval(&mut self, interval: u64) {
+        self.snapshot_interval = interval.max(1);
+    }
+
+    /// Submits a key-value write proposal to group 1 (non-blocking on commit).
+    pub async fn propose_kv(&mut self, key: Vec<u8>, value: Vec<u8>) -> Result<Index, ServerError> {
+        self.propose_kv_in_group(1, key, value).await
+    }
+
+    /// Submits a key-value write proposal to `group_id` (non-blocking on commit).
+    pub async fn propose_kv_in_group(
+        &mut self,
+        group_id: GroupId,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<Index, ServerError> {
+        let engine = self
+            .router
+            .engine(group_id)
+            .ok_or(ServerError::GroupNotFound(group_id))?;
+        if engine.role != Role::Leader {
+            return Err(ServerError::NotLeader {
+                leader_hint: engine.leader_id,
+            });
+        }
+
+        let raw = KvStateMachine::encode_put(&key, &value);
+        let (prepared, out_of_band) = self.payloads.prepare_proposal_with_blob(raw)?;
+
+        if let Some((digest, blob_data)) = out_of_band {
+            let targets = self.group_remote_targets(group_id);
+            let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let msg = WireMessage::BlobPut {
+                request_id: req_id,
+                from: self.id,
+                reply_addr: self.transport.local_addr(),
+                digest,
+                data: blob_data,
+            };
+            for addr in targets {
+                let _ = self.transport.send_wire(addr, &msg);
+            }
+        }
+
         let index = self
-            .engine
-            .propose(prepared)
-            .map_err(|_| ServerError::NotLeader)?;
+            .router
+            .propose(group_id, prepared)
+            .map_err(|_| ServerError::NotLeader { leader_hint: None })?;
 
         self.flush_and_send().await;
         Ok(index)
     }
 
-    /// Reads a value from the local state machine.
+    /// Submits a key-value write to `group_id`, replicates any large blob to a write quorum
+    /// beforehand, and awaits consensus commit + state-machine application.
+    pub async fn propose_kv_committed(
+        server: &Arc<Mutex<Self>>,
+        group_id: GroupId,
+        key: Vec<u8>,
+        value: Vec<u8>,
+    ) -> Result<Index, ServerError> {
+        let (prepared, blob_rx) = {
+            let mut s = server.lock().await;
+            let (voters, quorum_model, leader_hint, is_leader) = {
+                let engine = s
+                    .router
+                    .engine(group_id)
+                    .ok_or(ServerError::GroupNotFound(group_id))?;
+                (
+                    engine.config.peers.clone(),
+                    engine.config.quorum_model.clone(),
+                    engine.leader_id,
+                    engine.role == Role::Leader,
+                )
+            };
+            if !is_leader {
+                return Err(ServerError::NotLeader { leader_hint });
+            }
+
+            let raw = KvStateMachine::encode_put(&key, &value);
+            let (prepared, out_of_band) = s.payloads.prepare_proposal_with_blob(raw)?;
+
+            let blob_rx = if let Some((digest, blob_data)) = out_of_band {
+                let write_quorum = match quorum_model {
+                    QuorumModel::Majority => (voters.len() / 2) + 1,
+                    QuorumModel::Flexible { write_quorum, .. } => write_quorum,
+                };
+                let needed_remote = write_quorum.saturating_sub(1);
+
+                if needed_remote > 0 {
+                    let req_id = s.next_req_id.fetch_add(1, Ordering::Relaxed);
+                    let (tx, rx) = oneshot::channel();
+                    s.pending_blob_puts.insert(
+                        req_id,
+                        BlobPutWaiter {
+                            acks: HashSet::new(),
+                            needed_acks: needed_remote,
+                            notify: Some(tx),
+                        },
+                    );
+                    let targets = s.group_remote_targets(group_id);
+                    let msg = WireMessage::BlobPut {
+                        request_id: req_id,
+                        from: s.id,
+                        reply_addr: s.transport.local_addr(),
+                        digest,
+                        data: blob_data,
+                    };
+                    for addr in targets {
+                        let _ = s.transport.send_wire(addr, &msg);
+                    }
+                    Some(rx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            };
+
+            (prepared, blob_rx)
+        };
+
+        if let Some(rx) = blob_rx {
+            match tokio::time::timeout(Duration::from_secs(5), rx).await {
+                Ok(Ok(Ok(()))) => {}
+                Ok(Ok(Err(e))) => return Err(e),
+                _ => return Err(ServerError::Timeout),
+            }
+        }
+
+        let (index, commit_rx) = {
+            let mut s = server.lock().await;
+            let (is_leader, leader_hint) = {
+                let engine = s
+                    .router
+                    .engine(group_id)
+                    .ok_or(ServerError::GroupNotFound(group_id))?;
+                (engine.role == Role::Leader, engine.leader_id)
+            };
+            if !is_leader {
+                return Err(ServerError::NotLeader { leader_hint });
+            }
+
+            let idx = s
+                .router
+                .propose(group_id, prepared)
+                .map_err(|_| ServerError::NotLeader { leader_hint })?;
+            let (tx, rx) = oneshot::channel();
+            if let Some(grp) = s.groups.get_mut(&group_id) {
+                grp.pending_proposals.insert(idx, tx);
+            }
+            s.flush_and_send().await;
+            (idx, rx)
+        };
+
+        match tokio::time::timeout(Duration::from_secs(10), commit_rx).await {
+            Ok(Ok(Ok(_))) => Ok(index),
+            Ok(Ok(Err(e))) => Err(e),
+            _ => Err(ServerError::Timeout),
+        }
+    }
+
+    /// Performs a linearizable read on `group_id` using `LeaseManager` when valid,
+    /// falling back to `ReadIndex` quorum heartbeat + apply barrier.
+    pub async fn read_kv_linearizable(
+        server: &Arc<Mutex<Self>>,
+        group_id: GroupId,
+        key: &[u8],
+    ) -> Result<Option<Vec<u8>>, ServerError> {
+        let read_rx = {
+            let mut s = server.lock().await;
+            let now = s.start_instant.elapsed();
+            let (is_leader, leader_hint, commit_idx, is_single_node) = {
+                let engine = s
+                    .router
+                    .engine(group_id)
+                    .ok_or(ServerError::GroupNotFound(group_id))?;
+                let single =
+                    engine.config.peers.len() == 1 && engine.config.peers[0] == s.id;
+                (
+                    engine.role == Role::Leader,
+                    engine.leader_id,
+                    engine.commit_index,
+                    single,
+                )
+            };
+
+            if !is_leader {
+                return Err(ServerError::NotLeader { leader_hint });
+            }
+
+            if let Some(grp) = s.groups.get(&group_id) {
+                let lease_ok = grp.lease.is_valid_at(now) || is_single_node;
+                if lease_ok && grp.applied_index >= commit_idx {
+                    let kv = grp
+                        .state_machine
+                        .as_any()
+                        .downcast_ref::<KvStateMachine>();
+                    return Ok(kv.and_then(|m| m.get(key)));
+                }
+            }
+
+            let req_id = s.next_req_id.fetch_add(1, Ordering::Relaxed);
+            let read_idx = {
+                let engine = s
+                    .router
+                    .engine_mut(group_id)
+                    .ok_or(ServerError::GroupNotFound(group_id))?;
+                engine
+                    .request_read_index(req_id)
+                    .map_err(|_| ServerError::NotLeader { leader_hint })?
+            };
+
+            let self_id = s.id;
+            let (tx, rx) = oneshot::channel();
+            if let Some(grp) = s.groups.get_mut(&group_id) {
+                grp.read_index.initiate_read(req_id, read_idx, self_id);
+                grp.pending_reads.insert(req_id, tx);
+            }
+            s.flush_and_send().await;
+            rx
+        };
+
+        match tokio::time::timeout(Duration::from_secs(5), read_rx).await {
+            Ok(Ok(Ok(()))) => {
+                let s = server.lock().await;
+                let grp = s
+                    .groups
+                    .get(&group_id)
+                    .ok_or(ServerError::GroupNotFound(group_id))?;
+                let kv = grp
+                    .state_machine
+                    .as_any()
+                    .downcast_ref::<KvStateMachine>();
+                Ok(kv.and_then(|m| m.get(key)))
+            }
+            Ok(Ok(Err(e))) => Err(e),
+            _ => Err(ServerError::Timeout),
+        }
+    }
+
+    /// Serves a consistent snapshot read from a follower (or leader) if `read_ts <= closed_timestamp`.
+    pub fn read_kv_follower(
+        &self,
+        group_id: GroupId,
+        key: &[u8],
+        read_ts: u64,
+    ) -> Result<Option<Vec<u8>>, ServerError> {
+        let grp = self
+            .groups
+            .get(&group_id)
+            .ok_or(ServerError::GroupNotFound(group_id))?;
+        if !grp.closed_ts.can_serve_read(read_ts) {
+            return Err(ServerError::ReadFailed(format!(
+                "requested read_ts {read_ts} exceeds closed_timestamp {}",
+                grp.closed_ts.current()
+            )));
+        }
+        let kv = grp
+            .state_machine
+            .as_any()
+            .downcast_ref::<KvStateMachine>();
+        Ok(kv.and_then(|m| m.get(key)))
+    }
+
+    /// Returns the current closed timestamp known to `group_id`.
+    pub fn closed_timestamp(&self, group_id: GroupId) -> Option<u64> {
+        self.groups.get(&group_id).map(|g| g.closed_ts.current())
+    }
+
+    /// Proposes a dynamic membership change on `group_id` and awaits its commit.
+    pub async fn propose_conf_change(
+        server: &Arc<Mutex<Self>>,
+        group_id: GroupId,
+        change: ConfChange,
+        peer_addr: Option<SocketAddr>,
+    ) -> Result<Index, ServerError> {
+        let (idx, rx) = {
+            let mut s = server.lock().await;
+            if let Some(addr) = peer_addr {
+                s.peer_addresses.insert(change.node_id, addr);
+            }
+            let leader_hint = s.router.engine(group_id).and_then(|e| e.leader_id);
+            let idx = s
+                .router
+                .propose_conf_change(group_id, change)
+                .map_err(|e| {
+                    if e == "not leader" {
+                        ServerError::NotLeader { leader_hint }
+                    } else {
+                        ServerError::ConfChange(e.to_string())
+                    }
+                })?;
+
+            let (tx, rx) = oneshot::channel();
+            if let Some(grp) = s.groups.get_mut(&group_id) {
+                grp.pending_proposals.insert(idx, tx);
+            }
+            s.flush_and_send().await;
+            (idx, rx)
+        };
+
+        match tokio::time::timeout(Duration::from_secs(10), rx).await {
+            Ok(Ok(Ok(_))) => Ok(idx),
+            Ok(Ok(Err(e))) => Err(e),
+            _ => Err(ServerError::Timeout),
+        }
+    }
+
+    /// Triggers an immediate snapshot and WAL compaction for `group_id`.
+    pub fn trigger_snapshot(&mut self, group_id: GroupId) -> Result<SnapshotMeta, ServerError> {
+        self.trigger_snapshot_internal(group_id)
+    }
+
+    fn trigger_snapshot_internal(&mut self, group_id: GroupId) -> Result<SnapshotMeta, ServerError> {
+        let grp = self
+            .groups
+            .get(&group_id)
+            .ok_or(ServerError::GroupNotFound(group_id))?;
+        let applied_idx = grp.applied_index;
+        let sm_bytes = grp.state_machine.snapshot();
+
+        let engine = self
+            .router
+            .engine(group_id)
+            .ok_or(ServerError::GroupNotFound(group_id))?;
+        let term = engine
+            .log
+            .term_at(applied_idx)
+            .unwrap_or(engine.log.snapshot_term());
+
+        let meta = SnapshotMeta {
+            last_included_index: applied_idx,
+            last_included_term: term,
+            voters: engine.config.peers.clone(),
+            learners: engine.config.learners.clone(),
+            witnesses: engine.config.witnesses.iter().copied().collect(),
+        };
+
+        self.snapshots.save_snapshot(group_id, &meta, &sm_bytes)?;
+        self.wal.compact_group_up_to(group_id, applied_idx)?;
+        self.wal.sync()?;
+
+        if let Some(engine_mut) = self.router.engine_mut(group_id) {
+            engine_mut.set_snapshot(meta.clone(), sm_bytes);
+        }
+        Ok(meta)
+    }
+
+    /// Reads a value from the local state machine of group 1.
     pub fn read_local(&self, key: &[u8]) -> Option<Vec<u8>> {
-        self.state_machine.get(key).cloned()
+        self.read_local_in_group(1, key)
     }
 
-    /// Returns the current consensus role.
+    /// Reads a value from the local state machine of `group_id`.
+    pub fn read_local_in_group(&self, group_id: GroupId, key: &[u8]) -> Option<Vec<u8>> {
+        let grp = self.groups.get(&group_id)?;
+        let kv = grp
+            .state_machine
+            .as_any()
+            .downcast_ref::<KvStateMachine>()?;
+        kv.get(key)
+    }
+
+    /// Returns the current consensus role of group 1.
     pub fn role(&self) -> Role {
-        self.engine.role
+        self.group_role(1).unwrap_or(Role::Follower)
     }
 
-    /// Returns the current consensus term.
+    /// Returns the current consensus role of `group_id`.
+    pub fn group_role(&self, group_id: GroupId) -> Option<Role> {
+        self.router.engine(group_id).map(|e| e.role)
+    }
+
+    /// Returns the current consensus term of group 1.
     pub fn term(&self) -> u64 {
-        self.engine.current_term
+        self.router
+            .engine(1)
+            .map(|e| e.current_term)
+            .unwrap_or(0)
     }
 
-    /// Returns the commit index.
+    /// Returns the commit index of group 1.
     pub fn commit_index(&self) -> Index {
-        self.engine.commit_index
+        self.group_commit_index(1)
+    }
+
+    /// Returns the commit index of `group_id`.
+    pub fn group_commit_index(&self, group_id: GroupId) -> Index {
+        self.router
+            .engine(group_id)
+            .map(|e| e.commit_index)
+            .unwrap_or(0)
+    }
+
+    /// Returns the applied index of `group_id`.
+    pub fn last_applied(&self, group_id: GroupId) -> Index {
+        self.groups
+            .get(&group_id)
+            .map(|g| g.applied_index)
+            .unwrap_or(0)
+    }
+
+    /// Returns the activity status (`Active` or `Quiescent`) of `group_id`.
+    pub fn group_status(&self, group_id: GroupId) -> Option<GroupStatus> {
+        self.router.group_status(group_id)
+    }
+
+    /// Returns the voting peers of `group_id`.
+    pub fn group_peers(&self, group_id: GroupId) -> Option<Vec<NodeId>> {
+        self.router
+            .engine(group_id)
+            .map(|e| e.config.peers.clone())
+    }
+
+    /// Returns a reference to the Range 0 `MetadataRouter`.
+    pub fn metadata_router(&self) -> &MetadataRouter {
+        &self.metadata
+    }
+
+    /// Returns a mutable reference to the Range 0 `MetadataRouter`.
+    pub fn metadata_router_mut(&mut self) -> &mut MetadataRouter {
+        &mut self.metadata
     }
 
     /// Returns a mutable reference to the health monitor.
@@ -170,19 +738,58 @@ impl GraftServer {
         &mut self.health
     }
 
-    /// Gracefully stops the server runtime.
+    /// Gracefully stops the server runtime and transport background tasks.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
+        self.transport.shutdown();
     }
 
-    /// Manually triggers a logical consensus tick and message delivery.
+    /// Manually triggers a logical consensus tick, health check, gossip, and message delivery.
     pub async fn process_tick(&mut self) -> Result<(), ServerError> {
-        self.engine.tick();
+        self.tick_counter += 1;
         self.health.tick();
+        let suppressed = self.health.should_suppress_candidacy();
 
-        if self.engine.role == Role::Leader {
-            if let Some(target) = self.health.should_step_down() {
-                let _ = self.engine.transfer_leadership(target);
+        let now_ms = self.start_instant.elapsed().as_millis() as u64;
+        for gid in self.router.group_ids() {
+            if let Some(engine) = self.router.engine_mut(gid) {
+                engine.candidacy_suppressed = suppressed;
+                if engine.role == Role::Leader {
+                    engine.closed_timestamp = now_ms;
+                    if let Some(grp) = self.groups.get_mut(&gid) {
+                        let _ = grp.closed_ts.update(now_ms);
+                    }
+                }
+            }
+        }
+
+        self.router.tick_only();
+
+        if let Some(target) = self.health.should_step_down() {
+            for gid in self.router.group_ids() {
+                if let Some(engine) = self.router.engine_mut(gid)
+                    && engine.role == Role::Leader
+                    && engine.config.peers.contains(&target)
+                {
+                    let _ = engine.transfer_leadership(target);
+                }
+            }
+        }
+
+        if self.tick_counter.is_multiple_of(5) {
+            let signal = self.last_local_signal.unwrap_or_else(|| {
+                let pending: usize = self
+                    .groups
+                    .values()
+                    .map(|g| g.pipeline.pending_count())
+                    .sum();
+                HealthSignal::new(self.id, 500, 0, pending, 100)
+            });
+            let gossip = WireMessage::HealthGossip(signal);
+            for (&peer_id, &addr) in &self.peer_addresses {
+                if peer_id != self.id {
+                    let _ = self.transport.send_wire(addr, &gossip);
+                }
             }
         }
 
@@ -190,55 +797,331 @@ impl GraftServer {
         Ok(())
     }
 
-    async fn flush_and_send(&mut self) {
-        let committed = self.engine.drain_committed_entries();
-        if !committed.is_empty() {
-            self.pipeline.enqueue_committed(committed);
-            let to_apply = self.pipeline.pop_batch(100);
-
-            for entry in to_apply {
-                if let Ok(resolved) = self.payloads.resolve_entry(&entry.data) {
-                    if resolved.len() >= 4 {
-                        let klen = u32::from_be_bytes(resolved[0..4].try_into().unwrap()) as usize;
-                        if resolved.len() >= 4 + klen {
-                            let key = resolved[4..4 + klen].to_vec();
-                            let val = resolved[4 + klen..].to_vec();
-                            self.state_machine.insert(key, val);
-                        }
+    async fn handle_wire_message(&mut self, wire_msg: WireMessage) {
+        match wire_msg {
+            WireMessage::RaftBatch(batch) => {
+                let mut any_stepped = false;
+                for (gid, msg) in batch.messages {
+                    if self.router.step(gid, msg).is_ok() {
+                        any_stepped = true;
                     }
+                }
+                if any_stepped {
+                    self.flush_and_send().await;
+                }
+            }
+            WireMessage::HealthGossip(signal) => {
+                self.health.record_peer_signal(&signal);
+            }
+            WireMessage::BlobPut {
+                request_id,
+                from,
+                reply_addr,
+                digest,
+                data,
+            } => {
+                let ok = self.payloads.put_remote_blob(digest, &data).is_ok();
+                let ack = WireMessage::BlobPutAck {
+                    request_id,
+                    from: self.id,
+                    digest,
+                    ok,
+                };
+                let target = self
+                    .peer_addresses
+                    .get(&from)
+                    .copied()
+                    .unwrap_or(reply_addr);
+                let _ = self.transport.send_wire(target, &ack);
+                if ok {
+                    self.apply_pending_groups();
+                }
+            }
+            WireMessage::BlobPutAck {
+                request_id,
+                from,
+                ok,
+                ..
+            } => {
+                if let Some(waiter) = self.pending_blob_puts.get_mut(&request_id)
+                    && ok
+                {
+                    waiter.acks.insert(from);
+                    if waiter.acks.len() >= waiter.needed_acks
+                        && let Some(tx) = waiter.notify.take()
+                    {
+                        let _ = tx.send(Ok(()));
+                    }
+                }
+                if self
+                    .pending_blob_puts
+                    .get(&request_id)
+                    .map(|w| w.notify.is_none())
+                    .unwrap_or(false)
+                {
+                    self.pending_blob_puts.remove(&request_id);
+                }
+            }
+            WireMessage::BlobGet {
+                request_id,
+                from,
+                reply_addr,
+                digest,
+            } => {
+                let data = self.payloads.store().get(&digest).ok().flatten();
+                let resp = WireMessage::BlobGetResponse {
+                    request_id,
+                    from: self.id,
+                    digest,
+                    data,
+                };
+                let target = self
+                    .peer_addresses
+                    .get(&from)
+                    .copied()
+                    .unwrap_or(reply_addr);
+                let _ = self.transport.send_wire(target, &resp);
+            }
+            WireMessage::BlobGetResponse { digest, data, .. } => {
+                if let Some(bytes) = data
+                    && self.payloads.put_remote_blob(digest, &bytes).is_ok()
+                {
+                    for grp in self.groups.values_mut() {
+                        grp.requested_blobs.remove(&digest);
+                    }
+                    self.apply_pending_groups();
+                }
+            }
+        }
+    }
+
+    fn group_remote_targets(&self, group_id: GroupId) -> Vec<SocketAddr> {
+        let Some(engine) = self.router.engine(group_id) else {
+            return Vec::new();
+        };
+        engine
+            .config
+            .peers
+            .iter()
+            .chain(engine.config.learners.iter())
+            .copied()
+            .filter(|&pid| pid != self.id)
+            .filter_map(|pid| self.peer_addresses.get(&pid).copied())
+            .collect()
+    }
+
+    async fn flush_and_send(&mut self) {
+        let group_ids = self.router.group_ids();
+        let mut readies = Vec::with_capacity(group_ids.len());
+        let mut any_durable = false;
+
+        for gid in &group_ids {
+            if let Some(engine) = self.router.engine_mut(*gid) {
+                let ready = engine.take_ready();
+                if ready.hard_state.is_some()
+                    || ready.truncated_after.is_some()
+                    || !ready.entries.is_empty()
+                {
+                    any_durable = true;
+                }
+                readies.push((*gid, ready));
+            }
+        }
+
+        // Persist-before-send invariant: write & fsync WAL BEFORE sending any Raft messages.
+        if any_durable {
+            let start = Instant::now();
+            for (gid, ready) in &readies {
+                if let Some(hs) = ready.hard_state {
+                    let _ = self.wal.save_hard_state(*gid, hs);
+                }
+                if let Some(trunc_idx) = ready.truncated_after {
+                    let _ = self.wal.truncate_group_after(*gid, trunc_idx);
+                }
+                if !ready.entries.is_empty() {
+                    let _ = self.wal.append(*gid, &ready.entries);
+                }
+            }
+            let _ = self.wal.sync();
+            let elapsed_us = start.elapsed().as_micros() as u64;
+            let pending_total: usize = self
+                .groups
+                .values()
+                .map(|g| g.pipeline.pending_count())
+                .sum();
+            let signal = HealthSignal::new(
+                self.id,
+                elapsed_us,
+                0,
+                pending_total,
+                start.elapsed().as_millis() as u64,
+            );
+            self.health.record_local_sample(&signal);
+            self.last_local_signal = Some(signal);
+        }
+
+        // Coalesce outbound Raft messages per target physical node and send.
+        let mut coalesced: HashMap<NodeId, graft_multigroup::CoalescedBatch> = HashMap::new();
+        for (gid, ready) in &mut readies {
+            for msg in ready.messages.drain(..) {
+                coalesced
+                    .entry(msg.to)
+                    .or_insert_with(|| graft_multigroup::CoalescedBatch::new(msg.to))
+                    .push(*gid, msg);
+            }
+        }
+        for (target_id, batch) in coalesced {
+            if let Some(&addr) = self.peer_addresses.get(&target_id) {
+                let _ = self
+                    .transport
+                    .send_wire(addr, &WireMessage::RaftBatch(batch));
+            }
+        }
+
+        // Process snapshots, read acks, closed timestamps, and committed entries.
+        let now = self.start_instant.elapsed();
+        for (gid, mut ready) in readies {
+            if let Some((meta, snap_data)) = ready.snapshot_to_apply.take() {
+                let _ = self.snapshots.save_snapshot(gid, &meta, &snap_data);
+                let _ = self.wal.compact_group_up_to(gid, meta.last_included_index);
+                let _ = self.wal.sync();
+                if let Some(grp) = self.groups.get_mut(&gid) {
+                    let _ = grp.state_machine.restore(&snap_data);
+                    grp.pipeline = CommitApplyPipeline::new(meta.last_included_index, 5000);
+                    grp.applied_index = meta.last_included_index;
+                    grp.blocked_tail.clear();
+                }
+            }
+
+            let (voters, quorum_model, peer_closed_ts, is_leader) = match self.router.engine(gid) {
+                Some(e) => (
+                    e.config.peers.clone(),
+                    e.config.quorum_model.clone(),
+                    e.peer_closed_timestamp,
+                    e.role == Role::Leader,
+                ),
+                None => continue,
+            };
+
+            if let Some(grp) = self.groups.get_mut(&gid) {
+                if !is_leader && peer_closed_ts > grp.closed_ts.current() {
+                    let _ = grp.closed_ts.update(peer_closed_ts);
+                }
+
+                let mut heartbeat_acks: HashSet<NodeId> = HashSet::new();
+                for (ctx, from) in ready.read_acks {
+                    heartbeat_acks.insert(from);
+                    grp.read_index
+                        .record_ack(ctx, from, &voters, &quorum_model);
+                }
+                if is_leader && quorum_model.is_election_quorum(&heartbeat_acks, &voters) {
+                    grp.lease.renew(now);
+                }
+
+                if !ready.committed_entries.is_empty() {
+                    if let Some(gstate) = self.router.group_mut(gid) {
+                        gstate.wake();
+                    }
+                    grp.pipeline.enqueue_committed(ready.committed_entries);
                 }
             }
         }
 
-        let last_log = self.engine.log.last_index();
-        if last_log > self.last_persisted {
-            let start_idx = self.last_persisted + 1;
-            let count = (last_log - self.last_persisted) as usize;
-            let unpersisted = self.engine.log.slice(start_idx, count);
+        self.apply_pending_groups();
+    }
 
-            if !unpersisted.is_empty() {
-                let start = Instant::now();
-                let _ = self.wal.append(1, &unpersisted);
-                let _ = self.wal.sync();
-                self.last_persisted = last_log;
-                let elapsed_us = start.elapsed().as_micros() as u64;
+    fn apply_pending_groups(&mut self) {
+        let group_ids = self.router.group_ids();
+        let mut to_snapshot = Vec::new();
+        let mut blob_gets = Vec::new();
 
-                let signal = HealthSignal::new(
-                    self.id,
-                    elapsed_us,
-                    0,
-                    self.pipeline.pending_count(),
-                    start.elapsed().as_millis() as u64,
-                );
-                self.health.record_local_sample(&signal);
+        for gid in group_ids {
+            let (is_witness, snap_idx, targets) = {
+                let Some(engine) = self.router.engine(gid) else {
+                    continue;
+                };
+                (
+                    engine.config.witnesses.contains(&self.id),
+                    engine.log.snapshot_index(),
+                    self.group_remote_targets(gid),
+                )
+            };
+
+            let Some(grp) = self.groups.get_mut(&gid) else {
+                continue;
+            };
+
+            if grp.blocked_tail.is_empty() && grp.pipeline.pending_count() > 0 {
+                let popped = grp.pipeline.pop_batch(100);
+                grp.blocked_tail.extend(popped);
+            }
+
+            while let Some(entry) = grp.blocked_tail.pop_front() {
+                if entry.entry_type == EntryType::Normal && !is_witness {
+                    match PayloadManager::<DiskCasStore>::inspect_reference(&entry.data) {
+                        Ok(Some(reference)) => {
+                            if !self.payloads.store().contains(&reference.digest) {
+                                if grp.requested_blobs.insert(reference.digest) {
+                                    let req_id = self.next_req_id.fetch_add(1, Ordering::Relaxed);
+                                    let msg = WireMessage::BlobGet {
+                                        request_id: req_id,
+                                        from: self.id,
+                                        reply_addr: self.transport.local_addr(),
+                                        digest: reference.digest,
+                                    };
+                                    blob_gets.push((targets.clone(), msg));
+                                }
+                                grp.blocked_tail.push_front(entry);
+                                break;
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(_) => {}
+                    }
+
+                    let resp = match self.payloads.resolve_entry(&entry.data) {
+                        Ok(resolved) => grp.state_machine.apply(&resolved),
+                        Err(e) => {
+                            if let Some(tx) = grp.pending_proposals.remove(&entry.index) {
+                                let _ = tx.send(Err(ServerError::Blob(e)));
+                            }
+                            grp.applied_index = entry.index;
+                            continue;
+                        }
+                    };
+
+                    grp.applied_index = entry.index;
+                    if let Some(tx) = grp.pending_proposals.remove(&entry.index) {
+                        let _ = tx.send(Ok(resp));
+                    }
+                } else {
+                    grp.applied_index = entry.index;
+                    if let Some(tx) = grp.pending_proposals.remove(&entry.index) {
+                        let _ = tx.send(Ok(Vec::new()));
+                    }
+                }
+            }
+
+            let ready_read_ids = grp.read_index.ready_reads(grp.applied_index);
+            for rid in ready_read_ids {
+                if let Some(tx) = grp.pending_reads.remove(&rid) {
+                    let _ = tx.send(Ok(()));
+                }
+            }
+
+            if grp.applied_index.saturating_sub(snap_idx) >= self.snapshot_interval {
+                to_snapshot.push(gid);
             }
         }
 
-        let outbox = self.engine.take_outbox();
-        for msg in outbox {
-            if let Some(&addr) = self.peer_addresses.get(&msg.to) {
-                let _ = self.transport.send_message(addr, &msg).await;
+        for (targets, msg) in blob_gets {
+            for addr in targets {
+                let _ = self.transport.send_wire(addr, &msg);
             }
+        }
+
+        for gid in to_snapshot {
+            let _ = self.trigger_snapshot_internal(gid);
         }
     }
 }

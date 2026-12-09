@@ -10,6 +10,8 @@ thiserror.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
+rand.workspace = true
+rand_chacha.workspace = true
 graft-sim = { workspace = true, optional = true }
 
 [dev-dependencies]

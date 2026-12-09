@@ -1,7 +1,7 @@
 //! Consensus protocol message definitions.
 
 use serde::{Deserialize, Serialize};
-use crate::types::{Index, LogEntry, NodeId, Term};
+use crate::types::{Index, LogEntry, NodeId, SnapshotMeta, Term};
 
 /// Raft consensus message envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -58,16 +58,41 @@ pub enum MessagePayload {
     AppendEntriesResponse {
         /// True if follower contained entry matching `prev_log_index` and `prev_log_term`.
         success: bool,
-        /// Highest log index replicated by the follower.
+        /// Highest log index replicated/matched by this request.
         match_index: Index,
+        /// Term of the conflicting entry on the follower, if any (fast backup optimization).
+        conflict_term: Option<Term>,
+        /// First index of `conflict_term` or follower's `last_index + 1` (fast backup optimization).
+        conflict_index: Option<Index>,
     },
     /// Lightweight periodic heartbeat message from leader.
     HeartbeatRequest {
         /// Leader's commit index.
         commit_index: Index,
+        /// Optional ReadIndex correlation identifier.
+        read_ctx: Option<u64>,
+        /// Monotonic closed timestamp published by the leader for follower reads.
+        closed_timestamp: u64,
     },
     /// Acknowledgment of heartbeat.
-    HeartbeatResponse,
+    HeartbeatResponse {
+        /// Echoed ReadIndex correlation identifier, if any.
+        read_ctx: Option<u64>,
+    },
     /// Immediate election trigger sent during leadership transfer.
     TimeoutNow,
+    /// Snapshot transfer request sent when a follower lags behind the leader's compacted log.
+    InstallSnapshotRequest {
+        /// Snapshot boundary and membership metadata.
+        meta: SnapshotMeta,
+        /// Serialized state-machine snapshot bytes.
+        data: Vec<u8>,
+    },
+    /// Response to an `InstallSnapshotRequest`.
+    InstallSnapshotResponse {
+        /// True if snapshot was accepted and installed (or already superseded).
+        success: bool,
+        /// Snapshot index now present on the follower.
+        last_included_index: Index,
+    },
 }

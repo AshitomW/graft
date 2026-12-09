@@ -1,13 +1,78 @@
-//! Real OS TCP socket transport with length-prefixed message framing.
+//! Real OS TCP socket transport with multiplexed wire envelopes, frame limits,
+//! and non-blocking per-peer background writer tasks.
 
 use std::collections::HashMap;
 use std::net::SocketAddr;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex as StdMutex};
+use std::time::Duration;
+use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::{mpsc, Mutex};
-use graft_core::Message;
+use tokio::sync::mpsc;
+use graft_blob::BlobDigest;
+use graft_core::{Message, NodeId};
+use graft_health::HealthSignal;
+use graft_multigroup::CoalescedBatch;
+
+/// Maximum permitted incoming frame length (64 MiB).
+pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
+
+/// Multiplexed wire protocol message over TCP.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum WireMessage {
+    /// Coalesced multi-group Raft consensus messages.
+    RaftBatch(CoalescedBatch),
+    /// Periodic node health signal gossip.
+    HealthGossip(HealthSignal),
+    /// Out-of-band blob replication push.
+    BlobPut {
+        /// Request identifier for ack correlation.
+        request_id: u64,
+        /// Originating node ID.
+        from: NodeId,
+        /// Sender listening address for direct ack routing.
+        reply_addr: SocketAddr,
+        /// Expected SHA-256 content digest.
+        digest: BlobDigest,
+        /// Raw blob payload.
+        data: Vec<u8>,
+    },
+    /// Acknowledgment of a `BlobPut` request.
+    BlobPutAck {
+        /// Request identifier echoed from `BlobPut`.
+        request_id: u64,
+        /// Responding node ID.
+        from: NodeId,
+        /// Blob digest.
+        digest: BlobDigest,
+        /// True if stored and verified successfully.
+        ok: bool,
+    },
+    /// Pull request for a missing out-of-band blob.
+    BlobGet {
+        /// Request identifier.
+        request_id: u64,
+        /// Requesting node ID.
+        from: NodeId,
+        /// Requester listening address for direct response routing.
+        reply_addr: SocketAddr,
+        /// Requested SHA-256 digest.
+        digest: BlobDigest,
+    },
+    /// Response to a `BlobGet` request.
+    BlobGetResponse {
+        /// Request identifier.
+        request_id: u64,
+        /// Responding node ID.
+        from: NodeId,
+        /// Blob digest.
+        digest: BlobDigest,
+        /// Blob bytes if found locally.
+        data: Option<Vec<u8>>,
+    },
+}
 
 /// Transport network errors.
 #[derive(Debug, Error)]
@@ -18,47 +83,75 @@ pub enum TransportError {
     /// Message serialization or deserialization failure.
     #[error("message serialization error: {0}")]
     Serialization(#[from] serde_json::Error),
+    /// Frame exceeded `MAX_FRAME_SIZE`.
+    #[error("frame size {0} exceeds maximum permitted {MAX_FRAME_SIZE}")]
+    FrameTooLarge(usize),
+    /// Outbound peer channel is full or closed.
+    #[error("outbound send queue full or closed for {0}")]
+    QueueFull(SocketAddr),
     /// Connection closed prematurely.
     #[error("remote connection closed")]
     ConnectionClosed,
 }
 
-/// Asynchronous TCP network transport managing peer connections.
+/// Asynchronous TCP network transport managing non-blocking per-peer writer tasks.
 pub struct TcpTransport {
     local_addr: SocketAddr,
-    outbound_conns: Arc<Mutex<HashMap<SocketAddr, TcpStream>>>,
+    peer_queues: Arc<StdMutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>,
+    running: Arc<AtomicBool>,
 }
 
 impl TcpTransport {
     /// Constructs a transport from an already-bound TCP listener.
-    pub fn from_listener(listener: TcpListener) -> Result<(Self, mpsc::Receiver<Message>), TransportError> {
+    pub fn from_listener(
+        listener: TcpListener,
+    ) -> Result<(Self, mpsc::Receiver<WireMessage>), TransportError> {
         let local_addr = listener.local_addr()?;
-        let (inbound_tx, inbound_rx) = mpsc::channel(1024);
+        let (inbound_tx, inbound_rx) = mpsc::channel(2048);
+        let running = Arc::new(AtomicBool::new(true));
+        let accept_running = running.clone();
 
         tokio::spawn(async move {
-            while let Ok((mut socket, _)) = listener.accept().await {
-                let tx = inbound_tx.clone();
-                tokio::spawn(async move {
-                    while let Ok(msg) = Self::read_frame(&mut socket).await {
-                        if tx.send(msg).await.is_err() {
-                            break;
-                        }
+            loop {
+                if !accept_running.load(Ordering::Relaxed) {
+                    break;
+                }
+                match listener.accept().await {
+                    Ok((mut socket, _)) => {
+                        let tx = inbound_tx.clone();
+                        let conn_running = accept_running.clone();
+                        tokio::spawn(async move {
+                            while conn_running.load(Ordering::Relaxed) {
+                                match Self::read_frame(&mut socket).await {
+                                    Ok(msg) => {
+                                        if tx.send(msg).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                    Err(_) => break,
+                                }
+                            }
+                        });
                     }
-                });
+                    Err(_) => break,
+                }
             }
         });
 
         Ok((
             Self {
                 local_addr,
-                outbound_conns: Arc::new(Mutex::new(HashMap::new())),
+                peer_queues: Arc::new(StdMutex::new(HashMap::new())),
+                running,
             },
             inbound_rx,
         ))
     }
 
     /// Binds a TCP listener on the specified local address, returning transport and inbound message channel.
-    pub async fn bind(addr: SocketAddr) -> Result<(Self, mpsc::Receiver<Message>), TransportError> {
+    pub async fn bind(
+        addr: SocketAddr,
+    ) -> Result<(Self, mpsc::Receiver<WireMessage>), TransportError> {
         let listener = TcpListener::bind(addr).await?;
         Self::from_listener(listener)
     }
@@ -68,40 +161,110 @@ impl TcpTransport {
         self.local_addr
     }
 
-    /// Sends a consensus message to a target address over TCP.
-    pub async fn send_message(&self, target: SocketAddr, msg: &Message) -> Result<(), TransportError> {
-        let payload = serde_json::to_vec(msg)?;
-        let mut conns = self.outbound_conns.lock().await;
-
-        if let Some(stream) = conns.get_mut(&target) {
-            if Self::write_frame(stream, &payload).await.is_ok() {
-                return Ok(());
-            }
+    /// Signals background transport tasks to stop.
+    pub fn shutdown(&self) {
+        self.running.store(false, Ordering::Relaxed);
+        if let Ok(mut map) = self.peer_queues.lock() {
+            map.clear();
         }
-
-        conns.remove(&target);
-        let mut new_stream = TcpStream::connect(target).await?;
-        Self::write_frame(&mut new_stream, &payload).await?;
-        conns.insert(target, new_stream);
-        Ok(())
     }
 
-    async fn write_frame(stream: &mut TcpStream, data: &[u8]) -> Result<(), TransportError> {
-        let len = data.len() as u32;
-        stream.write_all(&len.to_be_bytes()).await?;
-        stream.write_all(data).await?;
+    /// Enqueues a single consensus message wrapped in a `CoalescedBatch` for group 1.
+    pub async fn send_message(
+        &self,
+        target: SocketAddr,
+        msg: &Message,
+    ) -> Result<(), TransportError> {
+        let mut batch = CoalescedBatch::new(msg.to);
+        batch.push(1, msg.clone());
+        self.send_wire(target, &WireMessage::RaftBatch(batch))
+    }
+
+    /// Non-blockingly enqueues a `WireMessage` onto the target peer's dedicated writer task.
+    pub fn send_wire(&self, target: SocketAddr, msg: &WireMessage) -> Result<(), TransportError> {
+        let payload = serde_json::to_vec(msg)?;
+        if payload.len() > MAX_FRAME_SIZE {
+            return Err(TransportError::FrameTooLarge(payload.len()));
+        }
+
+        let mut framed = Vec::with_capacity(4 + payload.len());
+        framed.extend_from_slice(&(payload.len() as u32).to_be_bytes());
+        framed.extend_from_slice(&payload);
+
+        let tx = {
+            let mut queues = self
+                .peer_queues
+                .lock()
+                .map_err(|_| TransportError::ConnectionClosed)?;
+            let needs_spawn = queues
+                .get(&target)
+                .map(|sender| sender.is_closed())
+                .unwrap_or(true);
+            if needs_spawn {
+                let (tx, rx) = mpsc::channel(256);
+                Self::spawn_peer_writer(target, rx, self.running.clone());
+                queues.insert(target, tx.clone());
+                tx
+            } else {
+                queues.get(&target).unwrap().clone()
+            }
+        };
+
+        tx.try_send(framed)
+            .map_err(|_| TransportError::QueueFull(target))
+    }
+
+    fn spawn_peer_writer(
+        target: SocketAddr,
+        mut rx: mpsc::Receiver<Vec<u8>>,
+        running: Arc<AtomicBool>,
+    ) {
+        tokio::spawn(async move {
+            let mut stream: Option<TcpStream> = None;
+
+            while running.load(Ordering::Relaxed) {
+                let Some(frame) = rx.recv().await else {
+                    break;
+                };
+
+                if stream.is_none() {
+                    if let Ok(Ok(connected)) =
+                        tokio::time::timeout(Duration::from_millis(500), TcpStream::connect(target))
+                            .await
+                    {
+                        let _ = connected.set_nodelay(true);
+                        stream = Some(connected);
+                    } else {
+                        continue;
+                    }
+                }
+
+                if let Some(s) = stream.as_mut()
+                    && Self::write_raw(s, &frame).await.is_err()
+                {
+                    stream = None;
+                }
+            }
+        });
+    }
+
+    async fn write_raw(stream: &mut TcpStream, framed: &[u8]) -> Result<(), TransportError> {
+        stream.write_all(framed).await?;
         stream.flush().await?;
         Ok(())
     }
 
-    async fn read_frame(stream: &mut TcpStream) -> Result<Message, TransportError> {
+    async fn read_frame(stream: &mut TcpStream) -> Result<WireMessage, TransportError> {
         let mut len_buf = [0u8; 4];
         stream.read_exact(&mut len_buf).await?;
         let len = u32::from_be_bytes(len_buf) as usize;
+        if len > MAX_FRAME_SIZE {
+            return Err(TransportError::FrameTooLarge(len));
+        }
 
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf).await?;
-        let msg: Message = serde_json::from_slice(&buf)?;
+        let msg: WireMessage = serde_json::from_slice(&buf)?;
         Ok(msg)
     }
 }

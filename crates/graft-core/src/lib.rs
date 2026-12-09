@@ -15,4 +15,7 @@ pub use log::{LogError, RaftLog};
 pub use message::{Message, MessagePayload};
 pub use pipeline::CommitApplyPipeline;
 pub use quorum::{QuorumError, QuorumModel, ReplicaRole};
-pub use types::{EntryType, HardState, Index, LogEntry, NodeId, Role, Term};
+pub use types::{
+    ConfChange, ConfChangeKind, EntryType, HardState, Index, LogEntry, NodeId, Ready, Role,
+    SnapshotMeta, Term,
+};
