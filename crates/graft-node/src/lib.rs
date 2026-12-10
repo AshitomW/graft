@@ -7,4 +7,4 @@ pub mod transport;
 
 pub use server::{GraftServer, ServerError};
 pub use state_machine::{KvStateMachine, StateMachine};
-pub use transport::{TcpTransport, TransportError, WireMessage};
+pub use transport::{NetworkFaultConfig, TcpTransport, TransportError, WireMessage};

@@ -54,3 +54,24 @@ fn test_sustained_degradation_triggers_stepdown() {
     let target = monitor.should_step_down();
     assert_eq!(target, Some(2));
 }
+
+#[test]
+fn test_pure_disk_stall_triggers_stepdown_even_with_zero_lag_and_queue() {
+    let mut monitor = HealthMonitor::new(1, MonitorConfig::default(), HealthThresholds::default());
+    monitor.record_peer_signal(&HealthSignal::new(2, 1_000, 0, 0, 100));
+
+    let healthy = HealthSignal::new(1, 1_000, 0, 0, 100);
+    for _ in 0..5 {
+        monitor.record_local_sample(&healthy);
+    }
+
+    // Pure slow-disk gray failure: fsync=80ms (>50ms), lag=0, queue=0 -> raw score = 0.40 (< 0.45).
+    let disk_stall = HealthSignal::new(1, 80_000, 0, 0, 100);
+    for _ in 0..15 {
+        monitor.tick();
+        monitor.record_local_sample(&disk_stall);
+    }
+
+    assert!(monitor.should_suppress_candidacy());
+    assert_eq!(monitor.should_step_down(), Some(2));
+}

@@ -3,11 +3,12 @@
 use crate::coalesced::CoalescedBatch;
 use crate::group::{GroupId, GroupState, GroupStatus};
 use graft_core::{ConfChange, Index, Message, MessagePayload, NodeId, RaftEngine};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::{BTreeMap, HashMap, HashSet};
 
 /// Coordinator managing multiple co-located Raft consensus groups with shared coalesced transport.
 pub struct MultiGroupRouter {
     groups: BTreeMap<GroupId, GroupState>,
+    active_groups: HashSet<GroupId>,
 }
 
 impl MultiGroupRouter {
@@ -15,6 +16,7 @@ impl MultiGroupRouter {
     pub fn new() -> Self {
         Self {
             groups: BTreeMap::new(),
+            active_groups: HashSet::new(),
         }
     }
 
@@ -22,11 +24,21 @@ impl MultiGroupRouter {
     pub fn add_group(&mut self, group_id: GroupId, engine: RaftEngine, max_idle_ticks: u64) {
         self.groups
             .insert(group_id, GroupState::new(engine, max_idle_ticks));
+        self.active_groups.insert(group_id);
     }
 
     /// Removes and returns a registered consensus group, if present.
     pub fn remove_group(&mut self, group_id: GroupId) -> Option<GroupState> {
+        self.active_groups.remove(&group_id);
         self.groups.remove(&group_id)
+    }
+
+    /// Immediately wakes a quiescent group into the active set.
+    pub fn wake_group(&mut self, group_id: GroupId) {
+        if let Some(group) = self.groups.get_mut(&group_id) {
+            group.wake();
+            self.active_groups.insert(group_id);
+        }
     }
 
     /// Routes an incoming message to the specified group, waking it on state-changing messages.
@@ -51,6 +63,7 @@ impl MultiGroupRouter {
         };
         if should_wake {
             group.wake();
+            self.active_groups.insert(group_id);
         }
         group.engine.step(msg);
         Ok(())
@@ -60,6 +73,7 @@ impl MultiGroupRouter {
     pub fn propose(&mut self, group_id: GroupId, data: Vec<u8>) -> Result<Index, &'static str> {
         let group = self.groups.get_mut(&group_id).ok_or("group not found")?;
         group.wake();
+        self.active_groups.insert(group_id);
         group.engine.propose(data)
     }
 
@@ -71,6 +85,7 @@ impl MultiGroupRouter {
     ) -> Result<Vec<Index>, &'static str> {
         let group = self.groups.get_mut(&group_id).ok_or("group not found")?;
         group.wake();
+        self.active_groups.insert(group_id);
         group.engine.propose_batch(batch)
     }
 
@@ -82,13 +97,22 @@ impl MultiGroupRouter {
     ) -> Result<Index, &'static str> {
         let group = self.groups.get_mut(&group_id).ok_or("group not found")?;
         group.wake();
+        self.active_groups.insert(group_id);
         group.engine.propose_conf_change(change)
     }
 
-    /// Advances logical tick across all active groups without draining outboxes.
+    /// Advances logical tick across active groups only (`O(active)`).
     pub fn tick_only(&mut self) {
-        for group in self.groups.values_mut() {
-            group.tick();
+        let active_ids: Vec<GroupId> = self.active_groups.iter().copied().collect();
+        for group_id in active_ids {
+            if let Some(group) = self.groups.get_mut(&group_id) {
+                group.tick();
+                if group.status == GroupStatus::Quiescent {
+                    self.active_groups.remove(&group_id);
+                }
+            } else {
+                self.active_groups.remove(&group_id);
+            }
         }
     }
 
@@ -106,23 +130,46 @@ impl MultiGroupRouter {
         node_batches.into_values().collect()
     }
 
-    /// Advances logical tick across all groups and returns coalesced network message batches.
+    /// Advances logical tick across active groups and returns coalesced network message batches.
     pub fn tick(&mut self) -> Vec<CoalescedBatch> {
         let mut node_batches: HashMap<NodeId, CoalescedBatch> = HashMap::new();
+        let active_ids: Vec<GroupId> = self.active_groups.iter().copied().collect();
 
-        for (&group_id, group) in self.groups.iter_mut() {
-            let active = group.tick();
-            if active {
-                for msg in group.engine.take_outbox() {
-                    node_batches
-                        .entry(msg.to)
-                        .or_insert_with(|| CoalescedBatch::new(msg.to))
-                        .push(group_id, msg);
+        for group_id in active_ids {
+            if let Some(group) = self.groups.get_mut(&group_id) {
+                let active = group.tick();
+                if active {
+                    for msg in group.engine.take_outbox() {
+                        node_batches
+                            .entry(msg.to)
+                            .or_insert_with(|| CoalescedBatch::new(msg.to))
+                            .push(group_id, msg);
+                    }
                 }
+                if group.status == GroupStatus::Quiescent {
+                    self.active_groups.remove(&group_id);
+                }
+            } else {
+                self.active_groups.remove(&group_id);
             }
         }
 
         node_batches.into_values().collect()
+    }
+
+    /// Returns all currently active group identifiers.
+    pub fn active_group_ids(&self) -> Vec<GroupId> {
+        self.active_groups.iter().copied().collect()
+    }
+
+    /// Returns the count of currently active groups.
+    pub fn active_count(&self) -> usize {
+        self.active_groups.len()
+    }
+
+    /// Returns the count of currently quiescent groups.
+    pub fn quiescent_count(&self) -> usize {
+        self.groups.len().saturating_sub(self.active_groups.len())
     }
 
     /// Returns all registered group identifiers in deterministic order.

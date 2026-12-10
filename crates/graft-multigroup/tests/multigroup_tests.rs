@@ -72,3 +72,34 @@ fn test_metadata_range_split_and_route() {
     assert_eq!(meta.find_group(b"mango"), Some(2));
     assert_eq!(meta.find_group(b"zebra"), Some(2));
 }
+
+#[test]
+fn test_10000_groups_o_active_quiescence() {
+    let mut router = MultiGroupRouter::new();
+    for gid in 1..=10_000 {
+        router.add_group(gid, create_engine(1), 5);
+    }
+    assert_eq!(router.len(), 10_000);
+    assert_eq!(router.active_count(), 10_000);
+    assert_eq!(router.quiescent_count(), 0);
+
+    for _ in 0..5 {
+        router.tick_only();
+    }
+    assert_eq!(router.active_count(), 0);
+    assert_eq!(router.quiescent_count(), 10_000);
+
+    // Waking 1 group puts only that group in the active set.
+    router.wake_group(4242);
+    assert_eq!(router.active_count(), 1);
+    assert_eq!(router.quiescent_count(), 9_999);
+
+    let start = std::time::Instant::now();
+    for _ in 0..1000 {
+        router.wake_group(4242);
+        router.tick_only();
+    }
+    let elapsed = start.elapsed();
+    // 1000 O(1)-active ticks across 10,000 resident groups must finish in a few milliseconds.
+    assert!(elapsed.as_millis() < 200, "ticks too slow: {elapsed:?}");
+}

@@ -49,6 +49,6 @@ impl ScoreCalculator {
             / (self.thresholds.max_acceptable_queue.max(1) as f64);
         let queue_score = (1.0 - queue_ratio).clamp(0.0, 1.0);
 
-        (0.5 * fsync_score + 0.3 * lag_score + 0.2 * queue_score).clamp(0.0, 1.0)
+        (0.60 * fsync_score + 0.25 * lag_score + 0.15 * queue_score).clamp(0.0, 1.0)
     }
 }

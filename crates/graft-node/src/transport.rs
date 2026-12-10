@@ -6,7 +6,7 @@ use graft_core::{Message, NodeId};
 use graft_health::HealthSignal;
 use graft_multigroup::CoalescedBatch;
 use serde::{Deserialize, Serialize};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
@@ -14,7 +14,7 @@ use std::time::Duration;
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
-use tokio::sync::mpsc;
+use tokio::sync::{Notify, mpsc};
 
 /// Maximum permitted incoming frame length (64 MiB).
 pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;
@@ -94,11 +94,29 @@ pub enum TransportError {
     ConnectionClosed,
 }
 
+/// Configurable real-TCP fault injection profile for WAN, jitter, packet drop, and partitions.
+#[derive(Debug, Clone, Default)]
+pub struct NetworkFaultConfig {
+    /// Base one-way delay added to all outbound frames (milliseconds).
+    pub base_delay_ms: u64,
+    /// Maximum uniform random jitter added on top of delay (milliseconds).
+    pub jitter_ms: u64,
+    /// Probability in `[0.0, 1.0]` of dropping an outbound frame.
+    pub drop_rate: f64,
+    /// Additional per-peer one-way delay overrides indexed by peer socket address.
+    pub peer_delays_ms: HashMap<SocketAddr, u64>,
+    /// Peer socket addresses to completely isolate (all outbound frames dropped).
+    pub blocked_peers: HashSet<SocketAddr>,
+}
+
 /// Asynchronous TCP network transport managing non-blocking per-peer writer tasks.
 pub struct TcpTransport {
     local_addr: SocketAddr,
     peer_queues: Arc<StdMutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>,
     running: Arc<AtomicBool>,
+    stop_notify: Arc<Notify>,
+    faults_enabled: Arc<AtomicBool>,
+    fault_config: Arc<StdMutex<NetworkFaultConfig>>,
 }
 
 impl TcpTransport {
@@ -107,22 +125,33 @@ impl TcpTransport {
         listener: TcpListener,
     ) -> Result<(Self, mpsc::Receiver<WireMessage>), TransportError> {
         let local_addr = listener.local_addr()?;
-        let (inbound_tx, inbound_rx) = mpsc::channel(2048);
+        let (inbound_tx, inbound_rx) = mpsc::channel(8192);
         let running = Arc::new(AtomicBool::new(true));
+        let stop_notify = Arc::new(Notify::new());
         let accept_running = running.clone();
+        let accept_notify = stop_notify.clone();
 
         tokio::spawn(async move {
             loop {
                 if !accept_running.load(Ordering::Relaxed) {
                     break;
                 }
-                match listener.accept().await {
+                let accepted = tokio::select! {
+                    _ = accept_notify.notified() => break,
+                    res = listener.accept() => res,
+                };
+                match accepted {
                     Ok((mut socket, _)) => {
                         let tx = inbound_tx.clone();
                         let conn_running = accept_running.clone();
+                        let conn_notify = accept_notify.clone();
                         tokio::spawn(async move {
                             while conn_running.load(Ordering::Relaxed) {
-                                match Self::read_frame(&mut socket).await {
+                                let read = tokio::select! {
+                                    _ = conn_notify.notified() => break,
+                                    res = Self::read_frame(&mut socket) => res,
+                                };
+                                match read {
                                     Ok(msg) => {
                                         if tx.send(msg).await.is_err() {
                                             break;
@@ -143,9 +172,28 @@ impl TcpTransport {
                 local_addr,
                 peer_queues: Arc::new(StdMutex::new(HashMap::new())),
                 running,
+                stop_notify,
+                faults_enabled: Arc::new(AtomicBool::new(false)),
+                fault_config: Arc::new(StdMutex::new(NetworkFaultConfig::default())),
             },
             inbound_rx,
         ))
+    }
+
+    /// Configures outbound network faults (latency, jitter, packet drop, partitions).
+    pub fn set_fault_config(&self, cfg: NetworkFaultConfig) {
+        if let Ok(mut guard) = self.fault_config.lock() {
+            *guard = cfg;
+        }
+        self.faults_enabled.store(true, Ordering::Relaxed);
+    }
+
+    /// Clears all active network faults and restores zero-overhead loopback/TCP delivery.
+    pub fn clear_faults(&self) {
+        if let Ok(mut guard) = self.fault_config.lock() {
+            *guard = NetworkFaultConfig::default();
+        }
+        self.faults_enabled.store(false, Ordering::Relaxed);
     }
 
     /// Binds a TCP listener on the specified local address, returning transport and inbound message channel.
@@ -164,6 +212,7 @@ impl TcpTransport {
     /// Signals background transport tasks to stop.
     pub fn shutdown(&self) {
         self.running.store(false, Ordering::Relaxed);
+        self.stop_notify.notify_waiters();
         if let Ok(mut map) = self.peer_queues.lock() {
             map.clear();
         }
@@ -201,8 +250,14 @@ impl TcpTransport {
                 .map(|sender| sender.is_closed())
                 .unwrap_or(true);
             if needs_spawn {
-                let (tx, rx) = mpsc::channel(256);
-                Self::spawn_peer_writer(target, rx, self.running.clone());
+                let (tx, rx) = mpsc::channel(2048);
+                Self::spawn_peer_writer(
+                    target,
+                    rx,
+                    self.running.clone(),
+                    self.faults_enabled.clone(),
+                    self.fault_config.clone(),
+                );
                 queues.insert(target, tx.clone());
                 tx
             } else {
@@ -214,18 +269,69 @@ impl TcpTransport {
             .map_err(|_| TransportError::QueueFull(target))
     }
 
+    fn next_rand_u64(state: &mut u64) -> u64 {
+        let mut x = *state;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        *state = x;
+        x
+    }
+
     fn spawn_peer_writer(
         target: SocketAddr,
         mut rx: mpsc::Receiver<Vec<u8>>,
         running: Arc<AtomicBool>,
+        faults_enabled: Arc<AtomicBool>,
+        fault_config: Arc<StdMutex<NetworkFaultConfig>>,
     ) {
         tokio::spawn(async move {
             let mut stream: Option<TcpStream> = None;
+            let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (target.port() as u64).max(1);
 
             while running.load(Ordering::Relaxed) {
                 let Some(frame) = rx.recv().await else {
                     break;
                 };
+
+                if faults_enabled.load(Ordering::Relaxed) {
+                    let (blocked, drop_rate, base_delay, peer_delay, jitter) =
+                        if let Ok(cfg) = fault_config.lock() {
+                            (
+                                cfg.blocked_peers.contains(&target),
+                                cfg.drop_rate,
+                                cfg.base_delay_ms,
+                                cfg.peer_delays_ms.get(&target).copied().unwrap_or(0),
+                                cfg.jitter_ms,
+                            )
+                        } else {
+                            (false, 0.0, 0, 0, 0)
+                        };
+                    if blocked {
+                        continue;
+                    }
+                    if drop_rate > 0.0 {
+                        let r = Self::next_rand_u64(&mut rng_state);
+                        let unit = (r >> 11) as f64 / ((1u64 << 53) as f64);
+                        if unit < drop_rate {
+                            continue;
+                        }
+                    }
+                    let jitter_extra = if jitter > 0 {
+                        Self::next_rand_u64(&mut rng_state) % (jitter + 1)
+                    } else {
+                        0
+                    };
+                    let delay_ms = base_delay
+                        .saturating_add(peer_delay)
+                        .saturating_add(jitter_extra);
+                    if delay_ms > 0 {
+                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
+                        if !running.load(Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                }
 
                 if stream.is_none() {
                     if let Ok(Ok(connected)) =

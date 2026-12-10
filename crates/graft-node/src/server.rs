@@ -3,7 +3,7 @@
 //! linearizable/follower reads, dynamic membership, and health-aware leadership.
 
 use crate::state_machine::{KvStateMachine, StateMachine};
-use crate::transport::{TcpTransport, TransportError, WireMessage};
+use crate::transport::{NetworkFaultConfig, TcpTransport, TransportError, WireMessage};
 use graft_blob::{BlobDigest, BlobError, BlobStore, DiskCasStore, PayloadManager};
 use graft_core::{
     CommitApplyPipeline, ConfChange, EntryType, Index, LogEntry, NodeId, QuorumModel, RaftConfig,
@@ -125,6 +125,9 @@ pub struct GraftServer {
     next_req_id: AtomicU64,
     pending_blob_puts: HashMap<u64, BlobPutWaiter>,
     propose_tx: mpsc::Sender<QueuedProposal>,
+    dirty_groups: HashSet<GroupId>,
+    pending_apply_groups: HashSet<GroupId>,
+    simulated_wal_delay_us: Arc<AtomicU64>,
 }
 
 impl GraftServer {
@@ -202,6 +205,9 @@ impl GraftServer {
             next_req_id: AtomicU64::new(1),
             pending_blob_puts: HashMap::new(),
             propose_tx,
+            dirty_groups: HashSet::new(),
+            pending_apply_groups: HashSet::new(),
+            simulated_wal_delay_us: Arc::new(AtomicU64::new(0)),
         };
 
         let sm = sm_factory(1);
@@ -299,6 +305,7 @@ impl GraftServer {
         self.router.add_group(group_id, engine, max_idle_ticks);
         self.groups
             .insert(group_id, GroupRuntime::new(sm, applied_index));
+        self.dirty_groups.insert(group_id);
         Ok(())
     }
 
@@ -383,6 +390,7 @@ impl GraftServer {
             .propose(group_id, prepared)
             .map_err(|_| ServerError::NotLeader { leader_hint: None })?;
 
+        self.dirty_groups.insert(group_id);
         self.flush_and_send().await;
         Ok(index)
     }
@@ -551,6 +559,7 @@ impl GraftServer {
                 grp.read_index.initiate_read(req_id, read_idx, self_id);
                 grp.pending_reads.insert(req_id, tx);
             }
+            s.dirty_groups.insert(group_id);
             s.flush_and_send().await;
             rx
         };
@@ -669,6 +678,7 @@ impl GraftServer {
             if let Some(grp) = s.groups.get_mut(&group_id) {
                 grp.pending_proposals.insert(idx, tx);
             }
+            s.dirty_groups.insert(group_id);
             s.flush_and_send().await;
             (idx, rx)
         };
@@ -809,20 +819,65 @@ impl GraftServer {
         &mut self.health
     }
 
+    /// Returns the number of currently active consensus groups.
+    pub fn active_group_count(&self) -> usize {
+        self.router.active_count()
+    }
+
+    /// Returns the number of currently quiescent consensus groups.
+    pub fn quiescent_group_count(&self) -> usize {
+        self.router.quiescent_count()
+    }
+
+    /// Returns the total number of registered consensus groups.
+    pub fn total_group_count(&self) -> usize {
+        self.router.len()
+    }
+
+    /// Injects an artificial WAL fsync delay (simulating slow-disk gray failure).
+    pub fn set_simulated_wal_delay(&self, delay: Duration) {
+        self.simulated_wal_delay_us
+            .store(delay.as_micros() as u64, Ordering::Relaxed);
+    }
+
+    /// Configures real-TCP fault injection (WAN RTT, jitter, packet drop, partitions).
+    pub fn set_network_faults(&self, cfg: NetworkFaultConfig) {
+        self.transport.set_fault_config(cfg);
+    }
+
+    /// Clears active real-TCP fault injection on this server's transport.
+    pub fn clear_network_faults(&self) {
+        self.transport.clear_faults();
+    }
+
+    /// Returns the local TCP listen address of this node's consensus transport.
+    pub fn local_addr(&self) -> SocketAddr {
+        self.transport.local_addr()
+    }
+
     /// Gracefully stops the server runtime and transport background tasks.
     pub fn stop(&mut self) {
         self.running.store(false, Ordering::Relaxed);
         self.transport.shutdown();
+        for grp in self.groups.values_mut() {
+            for (_, tx) in grp.pending_proposals.drain() {
+                let _ = tx.send(Err(ServerError::NotLeader { leader_hint: None }));
+            }
+            for (_, tx) in grp.pending_reads.drain() {
+                let _ = tx.send(Err(ServerError::NotLeader { leader_hint: None }));
+            }
+        }
     }
 
-    /// Manually triggers a logical consensus tick, health check, gossip, and message delivery.
+    /// Manually triggers a logical consensus tick, health check, gossip, and message delivery (`O(active)`).
     pub async fn process_tick(&mut self) -> Result<(), ServerError> {
         self.tick_counter += 1;
         self.health.tick();
         let suppressed = self.health.should_suppress_candidacy();
 
         let now_ms = self.start_instant.elapsed().as_millis() as u64;
-        for gid in self.router.group_ids() {
+        let active_ids = self.router.active_group_ids();
+        for &gid in &active_ids {
             if let Some(engine) = self.router.engine_mut(gid) {
                 engine.candidacy_suppressed = suppressed;
                 if engine.role == Role::Leader {
@@ -832,6 +887,7 @@ impl GraftServer {
                     }
                 }
             }
+            self.dirty_groups.insert(gid);
         }
 
         self.router.tick_only();
@@ -841,8 +897,10 @@ impl GraftServer {
                 if let Some(engine) = self.router.engine_mut(gid)
                     && engine.role == Role::Leader
                     && engine.config.peers.contains(&target)
+                    && engine.transfer_leadership(target).is_ok()
                 {
-                    let _ = engine.transfer_leadership(target);
+                    self.router.wake_group(gid);
+                    self.dirty_groups.insert(gid);
                 }
             }
         }
@@ -850,8 +908,9 @@ impl GraftServer {
         if self.tick_counter.is_multiple_of(5) {
             let signal = self.last_local_signal.unwrap_or_else(|| {
                 let pending: usize = self
-                    .groups
-                    .values()
+                    .pending_apply_groups
+                    .iter()
+                    .filter_map(|gid| self.groups.get(gid))
                     .map(|g| g.pipeline.pending_count())
                     .sum();
                 HealthSignal::new(self.id, 500, 0, pending, 100)
@@ -903,6 +962,7 @@ impl GraftServer {
             match self.router.propose_batch(gid, payloads) {
                 Ok(indices) => {
                     any_proposed = true;
+                    self.dirty_groups.insert(gid);
                     if let Some(grp) = self.groups.get_mut(&gid) {
                         for (idx, tx) in indices.into_iter().zip(senders.into_iter()) {
                             grp.pending_proposals.insert(idx, tx);
@@ -940,6 +1000,7 @@ impl GraftServer {
                 let mut stepped = false;
                 for (gid, msg) in batch.messages {
                     if self.router.step(gid, msg).is_ok() {
+                        self.dirty_groups.insert(gid);
                         stepped = true;
                     }
                 }
@@ -970,6 +1031,13 @@ impl GraftServer {
                     .unwrap_or(reply_addr);
                 let _ = self.transport.send_wire(target, &ack);
                 if ok {
+                    let blocked: Vec<GroupId> = self
+                        .groups
+                        .iter()
+                        .filter(|(_, g)| !g.blocked_tail.is_empty())
+                        .map(|(&gid, _)| gid)
+                        .collect();
+                    self.pending_apply_groups.extend(blocked);
                     self.apply_pending_groups();
                 }
                 false
@@ -1025,8 +1093,10 @@ impl GraftServer {
                 if let Some(bytes) = data
                     && self.payloads.put_remote_blob(digest, &bytes).is_ok()
                 {
-                    for grp in self.groups.values_mut() {
-                        grp.requested_blobs.remove(&digest);
+                    for (&gid, grp) in &mut self.groups {
+                        if grp.requested_blobs.remove(&digest) || !grp.blocked_tail.is_empty() {
+                            self.pending_apply_groups.insert(gid);
+                        }
                     }
                     self.apply_pending_groups();
                 }
@@ -1051,13 +1121,20 @@ impl GraftServer {
     }
 
     async fn flush_and_send(&mut self) {
-        let group_ids = self.router.group_ids();
+        let group_ids: Vec<GroupId> = self.dirty_groups.drain().collect();
+        if group_ids.is_empty() {
+            if !self.pending_apply_groups.is_empty() {
+                self.apply_pending_groups();
+            }
+            return;
+        }
+
         let mut readies = Vec::with_capacity(group_ids.len());
         let mut any_durable = false;
         let mut any_needs_sync = false;
 
-        for gid in &group_ids {
-            if let Some(engine) = self.router.engine_mut(*gid) {
+        for &gid in &group_ids {
+            if let Some(engine) = self.router.engine_mut(gid) {
                 let ready = engine.take_ready();
                 if ready.hard_state.is_some()
                     || ready.truncated_after.is_some()
@@ -1068,7 +1145,7 @@ impl GraftServer {
                 if ready.needs_sync {
                     any_needs_sync = true;
                 }
-                readies.push((*gid, ready));
+                readies.push((gid, ready));
             }
         }
 
@@ -1088,10 +1165,15 @@ impl GraftServer {
             }
             if any_needs_sync {
                 let _ = self.wal.sync();
+                let stall_us = self.simulated_wal_delay_us.load(Ordering::Relaxed);
+                if stall_us > 0 {
+                    tokio::time::sleep(Duration::from_micros(stall_us)).await;
+                }
                 let elapsed_us = start.elapsed().as_micros() as u64;
                 let pending_total: usize = self
-                    .groups
-                    .values()
+                    .pending_apply_groups
+                    .iter()
+                    .filter_map(|gid| self.groups.get(gid))
                     .map(|g| g.pipeline.pending_count())
                     .sum();
                 let signal = HealthSignal::new(
@@ -1136,6 +1218,7 @@ impl GraftServer {
                     grp.pipeline = CommitApplyPipeline::new(meta.last_included_index, 5000);
                     grp.applied_index = meta.last_included_index;
                     grp.blocked_tail.clear();
+                    self.pending_apply_groups.insert(gid);
                 }
             }
 
@@ -1154,6 +1237,7 @@ impl GraftServer {
                     let _ = grp.closed_ts.update(peer_closed_ts);
                 }
 
+                let had_acks = !ready.read_acks.is_empty();
                 let mut heartbeat_acks: HashSet<NodeId> = HashSet::new();
                 for (ctx, from) in ready.read_acks {
                     heartbeat_acks.insert(from);
@@ -1166,20 +1250,25 @@ impl GraftServer {
                     grp.lease.renew(now);
                 }
 
+                if had_acks || !grp.pending_reads.is_empty() {
+                    self.pending_apply_groups.insert(gid);
+                }
+
                 if !ready.committed_entries.is_empty() {
-                    if let Some(gstate) = self.router.group_mut(gid) {
-                        gstate.wake();
-                    }
+                    self.router.wake_group(gid);
                     grp.pipeline.enqueue_committed(ready.committed_entries);
+                    self.pending_apply_groups.insert(gid);
                 }
             }
         }
 
-        self.apply_pending_groups();
+        if !self.pending_apply_groups.is_empty() {
+            self.apply_pending_groups();
+        }
     }
 
     fn apply_pending_groups(&mut self) {
-        let group_ids = self.router.group_ids();
+        let group_ids: Vec<GroupId> = self.pending_apply_groups.drain().collect();
         let mut to_snapshot = Vec::new();
         let mut blob_gets = Vec::new();
 
@@ -1255,6 +1344,13 @@ impl GraftServer {
                 if let Some(tx) = grp.pending_reads.remove(&rid) {
                     let _ = tx.send(Ok(()));
                 }
+            }
+
+            if !grp.blocked_tail.is_empty()
+                || grp.pipeline.pending_count() > 0
+                || !grp.pending_reads.is_empty()
+            {
+                self.pending_apply_groups.insert(gid);
             }
 
             if grp.applied_index.saturating_sub(snap_idx) >= self.snapshot_interval {
