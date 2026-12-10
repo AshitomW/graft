@@ -307,6 +307,10 @@ impl RaftEngine {
                     if let Some(ctx) = read_ctx {
                         self.pending_read_acks.push((ctx, msg.from));
                     }
+                    if self.match_index.get(&msg.from).copied().unwrap_or(0) < self.log.last_index()
+                    {
+                        self.send_append_to(msg.from);
+                    }
                 }
             }
             MessagePayload::TimeoutNow => {

@@ -45,14 +45,30 @@ impl MultiGroupRouter {
     pub fn step(&mut self, group_id: GroupId, msg: Message) -> Result<(), &'static str> {
         let group = self.groups.get_mut(&group_id).ok_or("group not found")?;
         let should_wake = match &msg.payload {
-            MessagePayload::HeartbeatResponse { read_ctx } => read_ctx.is_some(),
+            MessagePayload::HeartbeatResponse { read_ctx } => {
+                read_ctx.is_some()
+                    || (group.engine.role == graft_core::Role::Leader
+                        && group
+                            .engine
+                            .match_index
+                            .get(&msg.from)
+                            .copied()
+                            .unwrap_or(0)
+                            < group.engine.log.last_index())
+            }
             MessagePayload::HeartbeatRequest {
                 commit_index,
                 read_ctx,
                 ..
             } => read_ctx.is_some() || *commit_index > group.engine.commit_index,
-            MessagePayload::AppendEntriesResponse { .. } => {
+            MessagePayload::AppendEntriesResponse {
+                success,
+                match_index,
+                ..
+            } => {
                 group.engine.commit_index < group.engine.log.last_index()
+                    || !*success
+                    || *match_index < group.engine.log.last_index()
             }
             MessagePayload::AppendEntriesRequest {
                 entries,
