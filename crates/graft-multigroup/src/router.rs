@@ -1,9 +1,9 @@
 //! Multi-group message router and tick coordinator.
 
-use std::collections::{BTreeMap, HashMap};
-use graft_core::{ConfChange, Index, Message, MessagePayload, NodeId, RaftEngine};
 use crate::coalesced::CoalescedBatch;
 use crate::group::{GroupId, GroupState, GroupStatus};
+use graft_core::{ConfChange, Index, Message, MessagePayload, NodeId, RaftEngine};
+use std::collections::{BTreeMap, HashMap};
 
 /// Coordinator managing multiple co-located Raft consensus groups with shared coalesced transport.
 pub struct MultiGroupRouter {
@@ -61,6 +61,17 @@ impl MultiGroupRouter {
         let group = self.groups.get_mut(&group_id).ok_or("group not found")?;
         group.wake();
         group.engine.propose(data)
+    }
+
+    /// Submits a batch of proposals to the specified group with a single broadcast.
+    pub fn propose_batch(
+        &mut self,
+        group_id: GroupId,
+        batch: Vec<Vec<u8>>,
+    ) -> Result<Vec<Index>, &'static str> {
+        let group = self.groups.get_mut(&group_id).ok_or("group not found")?;
+        group.wake();
+        group.engine.propose_batch(batch)
     }
 
     /// Submits a configuration change proposal to the specified group, waking it if quiescent.

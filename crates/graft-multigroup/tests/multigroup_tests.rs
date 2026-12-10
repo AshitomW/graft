@@ -1,6 +1,6 @@
-use std::collections::HashSet;
 use graft_core::{QuorumModel, RaftConfig, RaftEngine};
 use graft_multigroup::{GroupStatus, MetadataRouter, MultiGroupRouter};
+use std::collections::HashSet;
 
 fn create_engine(id: u64) -> RaftEngine {
     let config = RaftConfig {

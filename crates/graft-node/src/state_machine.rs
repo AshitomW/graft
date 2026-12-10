@@ -1,8 +1,8 @@
 //! Pluggable replicated state machine abstraction and reference KV implementation.
 
+use graft_blob::BlobDigest;
 use std::any::Any;
 use std::collections::{BTreeMap, HashSet};
-use graft_blob::BlobDigest;
 
 /// Trait implemented by deterministic state machines replicated by Graft.
 pub trait StateMachine: Send + Sync + 'static {
@@ -127,4 +127,3 @@ impl StateMachine for KvStateMachine {
         self
     }
 }
-

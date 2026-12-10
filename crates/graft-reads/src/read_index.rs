@@ -1,7 +1,7 @@
 //! ReadIndex protocol implementation for zero-disk linearizable reads.
 
-use std::collections::{HashMap, HashSet};
 use graft_core::{Index, NodeId, QuorumModel};
+use std::collections::{HashMap, HashSet};
 
 /// State of an in-flight ReadIndex request waiting for quorum confirmation.
 #[derive(Debug, Clone)]

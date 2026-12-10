@@ -51,7 +51,10 @@ impl GroupState {
         let no_pending_commits = self.engine.commit_index >= self.engine.log.last_index();
         let no_transfer = self.engine.lead_transferee.is_none();
 
-        if self.idle_ticks >= self.max_idle_ticks && stable_role && no_pending_commits && no_transfer
+        if self.idle_ticks >= self.max_idle_ticks
+            && stable_role
+            && no_pending_commits
+            && no_transfer
         {
             self.status = GroupStatus::Quiescent;
         }

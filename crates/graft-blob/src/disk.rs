@@ -1,12 +1,12 @@
 //! Disk-backed, atomic, SHA-256-verified Content-Addressed Storage.
 
+use crate::cas::{BlobDigest, BlobStore, compute_sha256, digest_to_hex, hex_to_digest};
+use crate::payload::BlobError;
 use std::collections::HashSet;
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
-use crate::cas::{compute_sha256, digest_to_hex, hex_to_digest, BlobDigest, BlobStore};
-use crate::payload::BlobError;
 
 static TMP_COUNTER: AtomicU64 = AtomicU64::new(0);
 
@@ -57,8 +57,7 @@ impl DiskCasStore {
                 .map_err(|e| BlobError::Io(e.to_string()))?;
             file.write_all(data)
                 .map_err(|e| BlobError::Io(e.to_string()))?;
-            file.sync_all()
-                .map_err(|e| BlobError::Io(e.to_string()))?;
+            file.sync_all().map_err(|e| BlobError::Io(e.to_string()))?;
         }
 
         fs::rename(&tmp_path, &final_path).map_err(|e| BlobError::Io(e.to_string()))?;
@@ -155,4 +154,3 @@ impl BlobStore for DiskCasStore {
         Ok(removed)
     }
 }
-

@@ -34,4 +34,3 @@ pub fn crc32_update(current: u32, data: &[u8]) -> u32 {
     }
     !crc
 }
-

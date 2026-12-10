@@ -1,14 +1,16 @@
 //! Flexible quorum models and replica classifications.
 
+use crate::types::NodeId;
 use std::collections::HashSet;
 use thiserror::Error;
-use crate::types::NodeId;
 
 /// Quorum validation errors.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 pub enum QuorumError {
     /// Write quorum and read quorum do not intersect.
-    #[error("quorum intersection violation: write quorum ({write_quorum}) + read quorum ({read_quorum}) <= total voters ({total_voters})")]
+    #[error(
+        "quorum intersection violation: write quorum ({write_quorum}) + read quorum ({read_quorum}) <= total voters ({total_voters})"
+    )]
     DisjointQuorums {
         /// Configured write quorum size.
         write_quorum: usize,

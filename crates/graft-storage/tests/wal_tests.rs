@@ -1,8 +1,8 @@
+use graft_core::{HardState, LogEntry, SnapshotMeta};
+use graft_storage::{SharedWal, SnapshotError, SnapshotStore, WalError, crc32};
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
-use tempfile::{tempdir, NamedTempFile};
-use graft_core::{HardState, LogEntry, SnapshotMeta};
-use graft_storage::{crc32, SharedWal, SnapshotError, SnapshotStore, WalError};
+use tempfile::{NamedTempFile, tempdir};
 
 #[test]
 fn test_crc32_standard_vector() {
@@ -123,7 +123,11 @@ fn test_wal_torn_tail_vs_mid_file_corruption() {
 
     // Flip a byte inside the first record's payload -> recovery must fail with CorruptRecord.
     {
-        let mut file = OpenOptions::new().read(true).write(true).open(&path).unwrap();
+        let mut file = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path)
+            .unwrap();
         file.seek(SeekFrom::Start(33)).unwrap();
         let mut b = [0u8; 1];
         file.read_exact(&mut b).unwrap();

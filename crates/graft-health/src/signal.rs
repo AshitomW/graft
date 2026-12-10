@@ -1,7 +1,7 @@
 //! Health signal data structures.
 
-use serde::{Deserialize, Serialize};
 use graft_core::NodeId;
+use serde::{Deserialize, Serialize};
 
 /// Snapshot of operational health metrics published by a cluster node.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]

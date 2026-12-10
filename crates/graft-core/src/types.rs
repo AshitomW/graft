@@ -136,6 +136,10 @@ pub struct SnapshotMeta {
 pub struct Ready {
     /// Updated hard state if it changed since the last `take_ready`.
     pub hard_state: Option<HardState>,
+    /// True if `term`, `voted_for`, `truncated_after`, or `entries` require `fdatasync` before sending messages.
+    pub needs_sync: bool,
+    /// True if a quorum of peers acknowledged a heartbeat or append since the last `take_ready`.
+    pub quorum_confirmed: bool,
     /// If set, conflicting WAL entries strictly after this index must be truncated before appending `entries`.
     pub truncated_after: Option<Index>,
     /// Newly appended log entries requiring persistence.

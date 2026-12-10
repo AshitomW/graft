@@ -1,5 +1,5 @@
-use std::collections::{HashMap, HashSet};
 use graft_core::{CommitApplyPipeline, LogEntry, QuorumModel, RaftConfig, RaftEngine, Role};
+use std::collections::{HashMap, HashSet};
 
 fn create_3_node_cluster() -> HashMap<u64, RaftEngine> {
     let peers = vec![1, 2, 3];

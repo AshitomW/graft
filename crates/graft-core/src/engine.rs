@@ -1,6 +1,3 @@
-use std::collections::{HashMap, HashSet};
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
 use crate::config::RaftConfig;
 use crate::log::RaftLog;
 use crate::message::{Message, MessagePayload};
@@ -8,6 +5,9 @@ use crate::types::{
     ConfChange, ConfChangeKind, EntryType, HardState, Index, LogEntry, NodeId, Ready, Role,
     SnapshotMeta, Term,
 };
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use std::collections::{HashMap, HashSet};
 
 /// Pure deterministic Raft consensus state machine.
 pub struct RaftEngine {
@@ -62,15 +62,13 @@ pub struct RaftEngine {
     pending_snapshot_to_apply: Option<(SnapshotMeta, Vec<u8>)>,
     pending_conf_index: Index,
     pending_read_acks: Vec<(u64, NodeId)>,
+    quorum_confirmed: bool,
 }
 
 impl RaftEngine {
     /// Creates a new Raft state machine engine with a deterministic seed derived from `config.id`.
     pub fn new(config: RaftConfig) -> Self {
-        let seed = config
-            .id
-            .wrapping_mul(0x9E37_79B9_7F4A_7C15)
-            ^ 0xA076_1D64_78BD_642F;
+        let seed = config.id.wrapping_mul(0x9E37_79B9_7F4A_7C15) ^ 0xA076_1D64_78BD_642F;
         Self::with_seed(config, seed)
     }
 
@@ -109,6 +107,7 @@ impl RaftEngine {
             pending_snapshot_to_apply: None,
             pending_conf_index: 0,
             pending_read_acks: Vec::new(),
+            quorum_confirmed: false,
         }
     }
 
@@ -302,6 +301,9 @@ impl RaftEngine {
             MessagePayload::HeartbeatResponse { read_ctx } => {
                 if self.role == Role::Leader && msg.term == self.current_term {
                     self.active_peers.insert(msg.from);
+                    if self.has_active_quorum() {
+                        self.quorum_confirmed = true;
+                    }
                     if let Some(ctx) = read_ctx {
                         self.pending_read_acks.push((ctx, msg.from));
                     }
@@ -330,26 +332,44 @@ impl RaftEngine {
 
     /// Submits a new normal entry proposal to the leader.
     pub fn propose(&mut self, data: Vec<u8>) -> Result<Index, &'static str> {
+        let indices = self.propose_batch(vec![data])?;
+        Ok(indices[0])
+    }
+
+    /// Submits a batch of normal entry proposals to the leader with a single broadcast.
+    pub fn propose_batch(&mut self, batch: Vec<Vec<u8>>) -> Result<Vec<Index>, &'static str> {
         if self.role != Role::Leader {
             return Err("not leader");
         }
+        if batch.is_empty() {
+            return Ok(Vec::new());
+        }
 
-        let new_index = self.log.last_index() + 1;
-        let entry = LogEntry::new_normal(self.current_term, new_index, data);
-        let _ = self.log.append(vec![entry]);
+        let start_index = self.log.last_index() + 1;
+        let mut indices = Vec::with_capacity(batch.len());
+        let mut entries = Vec::with_capacity(batch.len());
 
-        self.match_index.insert(self.config.id, new_index);
-        self.next_index.insert(self.config.id, new_index + 1);
+        for (offset, data) in batch.into_iter().enumerate() {
+            let idx = start_index + offset as u64;
+            indices.push(idx);
+            entries.push(LogEntry::new_normal(self.current_term, idx, data));
+        }
+
+        let last_idx = *indices.last().unwrap_or(&start_index);
+        let _ = self.log.append(entries);
+
+        self.match_index.insert(self.config.id, last_idx);
+        self.next_index.insert(self.config.id, last_idx + 1);
 
         if self.is_single_voter_self() {
             let old = self.commit_index;
-            self.commit_index = new_index;
-            self.apply_committed_conf_changes(old, new_index);
+            self.commit_index = last_idx;
+            self.apply_committed_conf_changes(old, last_idx);
         } else {
             self.bcast_append();
         }
 
-        Ok(new_index)
+        Ok(indices)
     }
 
     /// Proposes a dynamic cluster membership change (single-server change at a time).
@@ -465,6 +485,8 @@ impl RaftEngine {
     /// Callers must persist `hard_state`, `truncated_after`, and `entries` before transmitting `messages`.
     pub fn take_ready(&mut self) -> Ready {
         let current_hs = self.hard_state();
+        let term_or_vote_changed = current_hs.term != self.last_persisted_hard_state.term
+            || current_hs.voted_for != self.last_persisted_hard_state.voted_for;
         let hard_state = if current_hs != self.last_persisted_hard_state {
             self.last_persisted_hard_state = current_hs;
             Some(current_hs)
@@ -485,6 +507,8 @@ impl RaftEngine {
             Vec::new()
         };
 
+        let needs_sync = term_or_vote_changed || truncated_after.is_some() || !entries.is_empty();
+        let quorum_confirmed = std::mem::take(&mut self.quorum_confirmed);
         let snapshot_to_apply = self.pending_snapshot_to_apply.take();
         let committed_entries = self.drain_committed_entries();
         let messages = self.take_outbox();
@@ -492,6 +516,8 @@ impl RaftEngine {
 
         Ready {
             hard_state,
+            needs_sync,
+            quorum_confirmed,
             truncated_after,
             entries,
             snapshot_to_apply,
@@ -855,6 +881,9 @@ impl RaftEngine {
         conflict_index: Option<Index>,
     ) {
         self.active_peers.insert(from);
+        if self.has_active_quorum() {
+            self.quorum_confirmed = true;
+        }
 
         if success {
             let prev_match = self.match_index.get(&from).copied().unwrap_or(0);
@@ -1012,6 +1041,9 @@ impl RaftEngine {
         last_included_index: Index,
     ) {
         self.active_peers.insert(from);
+        if self.has_active_quorum() {
+            self.quorum_confirmed = true;
+        }
         if success {
             let prev_match = self.match_index.get(&from).copied().unwrap_or(0);
             let new_match = prev_match.max(last_included_index);
@@ -1217,7 +1249,8 @@ impl RaftEngine {
             || (candidate_last_term == my_last_term && candidate_last_index >= my_last_index)
     }
 
-    fn has_active_quorum(&self) -> bool {
+    /// Returns `true` if a quorum of voting peers has communicated recently.
+    pub fn has_active_quorum(&self) -> bool {
         self.config
             .quorum_model
             .is_election_quorum(&self.active_peers, &self.config.peers)

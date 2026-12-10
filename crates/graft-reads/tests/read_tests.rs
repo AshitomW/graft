@@ -1,6 +1,6 @@
-use std::time::Duration;
 use graft_core::QuorumModel;
 use graft_reads::{ClosedTimestampManager, LeaseConfig, LeaseManager, ReadIndexManager};
+use std::time::Duration;
 
 #[test]
 fn test_read_index_lifecycle() {

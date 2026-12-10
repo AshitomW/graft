@@ -1,20 +1,20 @@
 //! Real OS TCP socket transport with multiplexed wire envelopes, frame limits,
 //! and non-blocking per-peer background writer tasks.
 
+use graft_blob::BlobDigest;
+use graft_core::{Message, NodeId};
+use graft_health::HealthSignal;
+use graft_multigroup::CoalescedBatch;
+use serde::{Deserialize, Serialize};
 use std::collections::HashMap;
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
 use std::time::Duration;
-use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
 use tokio::sync::mpsc;
-use graft_blob::BlobDigest;
-use graft_core::{Message, NodeId};
-use graft_health::HealthSignal;
-use graft_multigroup::CoalescedBatch;
 
 /// Maximum permitted incoming frame length (64 MiB).
 pub const MAX_FRAME_SIZE: usize = 64 * 1024 * 1024;

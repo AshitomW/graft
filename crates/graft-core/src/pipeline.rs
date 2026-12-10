@@ -1,7 +1,7 @@
 //! Decoupled commit and apply pipeline with micro-batching.
 
-use std::collections::VecDeque;
 use crate::types::{Index, LogEntry};
+use std::collections::VecDeque;
 
 /// Decoupled pipeline managing the transition from committed log entries to applied state machine updates.
 #[derive(Debug, Clone)]

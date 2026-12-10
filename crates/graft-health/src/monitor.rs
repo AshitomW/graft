@@ -1,10 +1,10 @@
 //! Health monitoring, hysteresis state machine, and adaptive leadership gating.
 
-use std::collections::HashMap;
-use graft_core::NodeId;
 use crate::ewma::EwmaFilter;
 use crate::score::{HealthThresholds, ScoreCalculator};
 use crate::signal::HealthSignal;
+use graft_core::NodeId;
+use std::collections::HashMap;
 
 /// Health monitor configuration options.
 #[derive(Debug, Clone, Copy)]
@@ -108,7 +108,9 @@ impl HealthMonitor {
         let best_peer = self
             .peer_scores
             .iter()
-            .filter(|(id, score)| **id != self.local_id && **score >= self.config.recovery_threshold)
+            .filter(|(id, score)| {
+                **id != self.local_id && **score >= self.config.recovery_threshold
+            })
             .max_by(|a, b| a.1.partial_cmp(b.1).unwrap_or(std::cmp::Ordering::Equal))
             .map(|(id, _)| *id);
 

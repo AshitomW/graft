@@ -1,8 +1,8 @@
 //! Coalesced network batching across multi-groups.
 
-use serde::{Deserialize, Serialize};
-use graft_core::{Message, NodeId};
 use crate::group::GroupId;
+use graft_core::{Message, NodeId};
+use serde::{Deserialize, Serialize};
 
 /// A batch of consensus messages multiplexed across multiple groups for a single destination node.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]

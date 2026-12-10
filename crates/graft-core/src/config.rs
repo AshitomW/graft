@@ -1,7 +1,7 @@
-use std::collections::HashSet;
-use thiserror::Error;
 use crate::quorum::{QuorumError, QuorumModel};
 use crate::types::NodeId;
+use std::collections::HashSet;
+use thiserror::Error;
 
 /// Configuration validation errors.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

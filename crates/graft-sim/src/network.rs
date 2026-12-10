@@ -1,10 +1,10 @@
 //! Deterministic simulated network with fault injection.
 
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
 use std::cmp::Ordering;
 use std::collections::{BinaryHeap, HashSet};
 use std::time::Duration;
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
 
 /// Unique identifier for a node in the cluster.
 pub type NodeId = u64;
@@ -40,7 +40,10 @@ impl<T> PartialOrd for SimMessage<T> {
 
 impl<T> Ord for SimMessage<T> {
     fn cmp(&self, other: &Self) -> Ordering {
-        other.deliver_at.cmp(&self.deliver_at).then_with(|| other.id.cmp(&self.id))
+        other
+            .deliver_at
+            .cmp(&self.deliver_at)
+            .then_with(|| other.id.cmp(&self.id))
     }
 }
 

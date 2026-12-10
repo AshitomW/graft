@@ -1,8 +1,8 @@
-use std::collections::{HashMap, HashSet};
 use graft_core::{
-    ConfChange, ConfChangeKind, LogEntry, Message, MessagePayload, QuorumModel,
-    RaftConfig, RaftEngine, RaftLog, Role, SnapshotMeta,
+    ConfChange, ConfChangeKind, LogEntry, Message, MessagePayload, QuorumModel, RaftConfig,
+    RaftEngine, RaftLog, Role, SnapshotMeta,
 };
+use std::collections::{HashMap, HashSet};
 
 fn base_config(id: u64, peers: Vec<u64>) -> RaftConfig {
     RaftConfig {
@@ -169,7 +169,11 @@ fn test_fast_log_backup_via_conflict_hints() {
     let mut cluster = HashMap::new();
     cluster.insert(1, leader2);
     cluster.insert(3, follower);
-    cluster.get_mut(&1).unwrap().propose(b"trigger".to_vec()).unwrap();
+    cluster
+        .get_mut(&1)
+        .unwrap()
+        .propose(b"trigger".to_vec())
+        .unwrap();
 
     for _ in 0..10 {
         rtts += 1;
@@ -185,12 +189,23 @@ fn test_fast_log_backup_via_conflict_hints() {
                 t.step(m);
             }
         }
-        if cluster.get(&1).unwrap().match_index.get(&3).copied().unwrap_or(0) >= 52 {
+        if cluster
+            .get(&1)
+            .unwrap()
+            .match_index
+            .get(&3)
+            .copied()
+            .unwrap_or(0)
+            >= 52
+        {
             break;
         }
     }
 
-    assert!(rtts <= 6, "expected fast backup in <=6 message hops (3 RTTs), took {rtts}");
+    assert!(
+        rtts <= 6,
+        "expected fast backup in <=6 message hops (3 RTTs), took {rtts}"
+    );
     assert_eq!(cluster.get(&3).unwrap().log.last_index(), 52);
     assert_eq!(cluster.get(&3).unwrap().log.term_at(1), Some(2));
 }
@@ -244,7 +259,10 @@ fn test_log_compaction_and_install_snapshot() {
 
     let ready3 = cluster.get_mut(&3).unwrap().take_ready();
     assert_eq!(
-        ready3.snapshot_to_apply.as_ref().map(|(m, d)| (m.last_included_index, d.clone())),
+        ready3
+            .snapshot_to_apply
+            .as_ref()
+            .map(|(m, d)| (m.last_included_index, d.clone())),
         Some((8, b"snap-state-at-8".to_vec()))
     );
     assert_eq!(cluster.get(&3).unwrap().log.snapshot_index(), 8);
@@ -289,14 +307,16 @@ fn test_dynamic_conf_change_and_leader_self_removal() {
         })
         .unwrap();
     // Concurrent uncommitted conf change must be rejected.
-    assert!(cluster
-        .get_mut(&1)
-        .unwrap()
-        .propose_conf_change(ConfChange {
-            kind: ConfChangeKind::PromoteVoter,
-            node_id: 4,
-        })
-        .is_err());
+    assert!(
+        cluster
+            .get_mut(&1)
+            .unwrap()
+            .propose_conf_change(ConfChange {
+                kind: ConfChangeKind::PromoteVoter,
+                node_id: 4,
+            })
+            .is_err()
+    );
 
     deliver_all(&mut cluster);
     assert!(cluster.get(&1).unwrap().commit_index >= c1);

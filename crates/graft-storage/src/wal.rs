@@ -1,13 +1,13 @@
 //! Shared sequential append-only Write-Ahead Log with CRC32 integrity,
 //! durable HardState/truncation records, and segmented log reclamation.
 
+use crate::crc::crc32;
+use graft_core::{EntryType, HardState, Index, LogEntry};
 use std::collections::{BTreeMap, HashMap};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Seek, SeekFrom, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use graft_core::{EntryType, HardState, Index, LogEntry};
-use crate::crc::crc32;
 
 const RECORD_MAGIC: [u8; 2] = *b"GW";
 const HEADER_LEN: usize = 15; // 2B magic + 1B rec_type + 8B group_id + 4B payload_len
@@ -435,7 +435,7 @@ impl SharedWal {
         payload
     }
 
-    /// Appends a batch of entries belonging to the specified group to the WAL.
+    /// Appends a batch of entries belonging to the specified group to the WAL in one batched write.
     pub fn append(&mut self, group_id: u64, entries: &[LogEntry]) -> Result<(), WalError> {
         if entries.is_empty() {
             return Ok(());
@@ -443,29 +443,50 @@ impl SharedWal {
 
         self.maybe_rotate()?;
 
+        let total_hint: usize = entries
+            .iter()
+            .map(|e| HEADER_LEN + 17 + e.data.len() + 4)
+            .sum();
+        let mut batch_buf = Vec::with_capacity(total_hint);
+        let mut max_entry_idx = 0u64;
+
         for entry in entries {
-            let mut payload = Vec::with_capacity(17 + entry.data.len());
-            payload.extend_from_slice(&entry.term.to_be_bytes());
-            payload.extend_from_slice(&entry.index.to_be_bytes());
+            let payload_len = 17 + entry.data.len();
+            let rec_start = batch_buf.len();
+            batch_buf.extend_from_slice(&RECORD_MAGIC);
+            batch_buf.push(REC_LOG_ENTRY);
+            batch_buf.extend_from_slice(&group_id.to_be_bytes());
+            batch_buf.extend_from_slice(&(payload_len as u32).to_be_bytes());
+            batch_buf.extend_from_slice(&entry.term.to_be_bytes());
+            batch_buf.extend_from_slice(&entry.index.to_be_bytes());
             let type_byte = match entry.entry_type {
                 EntryType::Normal => 0u8,
                 EntryType::Configuration => 1u8,
                 EntryType::NoOp => 2u8,
             };
-            payload.push(type_byte);
-            payload.extend_from_slice(&entry.data);
+            batch_buf.push(type_byte);
+            batch_buf.extend_from_slice(&entry.data);
+            let checksum = crc32(&batch_buf[rec_start..]);
+            batch_buf.extend_from_slice(&checksum.to_be_bytes());
 
-            let frame = Self::encode_record(REC_LOG_ENTRY, group_id, &payload);
-            self.write_frame(&frame)?;
-
-            if let WalMode::Segmented { active, .. } = &mut self.mode {
-                let max_idx = active.max_group_indices.entry(group_id).or_insert(0);
-                *max_idx = (*max_idx).max(entry.index);
-            }
+            max_entry_idx = max_entry_idx.max(entry.index);
 
             let group_entries = self.index.entry(group_id).or_default();
-            group_entries.retain(|e| e.index < entry.index);
+            if group_entries
+                .last()
+                .map(|last| last.index >= entry.index)
+                .unwrap_or(false)
+            {
+                group_entries.retain(|e| e.index < entry.index);
+            }
             group_entries.push(entry.clone());
+        }
+
+        self.write_frame(&batch_buf)?;
+
+        if let WalMode::Segmented { active, .. } = &mut self.mode {
+            let max_idx = active.max_group_indices.entry(group_id).or_insert(0);
+            *max_idx = (*max_idx).max(max_entry_idx);
         }
         Ok(())
     }
@@ -531,9 +552,9 @@ impl SharedWal {
         Ok(removed)
     }
 
-    /// Forces physical synchronization of all pending writes to disk (`sync_all`).
+    /// Forces physical synchronization of pending data writes to disk (`sync_data`).
     pub fn sync(&mut self) -> Result<(), WalError> {
-        self.file.sync_all()?;
+        self.file.sync_data()?;
         Ok(())
     }
 

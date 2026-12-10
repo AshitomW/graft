@@ -1,12 +1,12 @@
-use std::collections::{BTreeMap, HashMap, HashSet};
-use std::time::Duration;
-use rand::{Rng, SeedableRng};
-use rand_chacha::ChaCha8Rng;
 use graft_core::{
     EntryType, HardState, Index, LogEntry, Message, QuorumModel, RaftConfig, RaftEngine, Role,
     SnapshotMeta, Term,
 };
 use graft_sim::DeterministicRunner;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha8Rng;
+use std::collections::{BTreeMap, HashMap, HashSet};
+use std::time::Duration;
 
 #[test]
 fn test_deterministic_chaos_cluster_election() {
@@ -102,10 +102,7 @@ fn persist_ready_to_sim_disk(
     }
     if let Some((ref meta, ref data)) = ready.snapshot_to_apply {
         entries_store.retain(|&idx, _| idx > meta.last_included_index);
-        disk.write(
-            b"snap".to_vec(),
-            serde_json::to_vec(&(meta, data)).unwrap(),
-        );
+        disk.write(b"snap".to_vec(), serde_json::to_vec(&(meta, data)).unwrap());
         disk.write(
             b"entries".to_vec(),
             serde_json::to_vec(&entries_store.values().cloned().collect::<Vec<_>>()).unwrap(),
@@ -134,7 +131,10 @@ fn test_multi_seed_chaos_crash_restart_and_invariants() {
         let mut next_prop = 1u64;
 
         for &id in &node_ids {
-            nodes.insert(id, RaftEngine::with_seed(make_config(id, &node_ids), seed ^ id));
+            nodes.insert(
+                id,
+                RaftEngine::with_seed(make_config(id, &node_ids), seed ^ id),
+            );
             disk_logs.insert(id, BTreeMap::new());
             state_machines.insert(id, BTreeMap::new());
         }
@@ -225,8 +225,7 @@ fn test_multi_seed_chaos_crash_restart_and_invariants() {
                 persist_ready_to_sim_disk(disk, &ready, dlog);
 
                 if let Some((meta, data)) = ready.snapshot_to_apply {
-                    let restored: BTreeMap<Index, Vec<u8>> =
-                        serde_json::from_slice(&data).unwrap();
+                    let restored: BTreeMap<Index, Vec<u8>> = serde_json::from_slice(&data).unwrap();
                     state_machines.insert(id, restored);
                     let _ = meta;
                 }
@@ -235,8 +234,16 @@ fn test_multi_seed_chaos_crash_restart_and_invariants() {
                 for entry in ready.committed_entries {
                     if entry.entry_type == EntryType::Normal {
                         if let Some((prev_term, prev_data)) = committed_oracle.get(&entry.index) {
-                            assert_eq!(*prev_term, entry.term, "seed {seed}: term mismatch at {}", entry.index);
-                            assert_eq!(*prev_data, entry.data, "seed {seed}: data mismatch at {}", entry.index);
+                            assert_eq!(
+                                *prev_term, entry.term,
+                                "seed {seed}: term mismatch at {}",
+                                entry.index
+                            );
+                            assert_eq!(
+                                *prev_data, entry.data,
+                                "seed {seed}: data mismatch at {}",
+                                entry.index
+                            );
                         } else {
                             committed_oracle.insert(entry.index, (entry.term, entry.data.clone()));
                         }
@@ -315,12 +322,8 @@ fn test_multi_seed_chaos_crash_restart_and_invariants() {
             {
                 sm = m;
             }
-            let mut engine = RaftEngine::from_persisted(
-                make_config(recover_id, &node_ids),
-                hs,
-                snap,
-                entries,
-            );
+            let mut engine =
+                RaftEngine::from_persisted(make_config(recover_id, &node_ids), hs, snap, entries);
             for e in engine.drain_committed_entries() {
                 if e.entry_type == EntryType::Normal {
                     sm.insert(e.index, e.data);
@@ -342,8 +345,7 @@ fn test_multi_seed_chaos_crash_restart_and_invariants() {
                 }
                 let ready = node.take_ready();
                 if let Some((_, data)) = ready.snapshot_to_apply {
-                    let restored: BTreeMap<Index, Vec<u8>> =
-                        serde_json::from_slice(&data).unwrap();
+                    let restored: BTreeMap<Index, Vec<u8>> = serde_json::from_slice(&data).unwrap();
                     state_machines.insert(id, restored);
                 }
                 let sm = state_machines.get_mut(&id).unwrap();
@@ -379,7 +381,10 @@ fn test_multi_seed_chaos_crash_restart_and_invariants() {
         }
 
         // Invariant 2: At least one proposal committed and replicated across all 5 nodes.
-        assert!(!committed_oracle.is_empty(), "seed {seed}: no entries committed");
+        assert!(
+            !committed_oracle.is_empty(),
+            "seed {seed}: no entries committed"
+        );
         let max_committed = nodes.values().map(|n| n.commit_index).max().unwrap();
         for (&id, n) in &nodes {
             assert_eq!(

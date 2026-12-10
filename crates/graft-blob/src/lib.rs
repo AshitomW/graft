@@ -6,7 +6,7 @@ pub mod disk;
 pub mod payload;
 
 pub use cas::{
-    compute_sha256, digest_to_hex, hex_to_digest, BlobDigest, BlobStore, ContentAddressedStore,
+    BlobDigest, BlobStore, ContentAddressedStore, compute_sha256, digest_to_hex, hex_to_digest,
 };
 pub use disk::DiskCasStore;
 pub use payload::{BlobError, BlobReference, PayloadManager};

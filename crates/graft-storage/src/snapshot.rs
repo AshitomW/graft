@@ -1,11 +1,11 @@
 //! Atomic, CRC32-verified snapshot persistence for consensus groups.
 
+use crate::crc::crc32;
+use graft_core::{Index, SnapshotMeta, Term};
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use thiserror::Error;
-use graft_core::{Index, SnapshotMeta, Term};
-use crate::crc::crc32;
 
 const SNAPSHOT_MAGIC: [u8; 2] = *b"GS";
 
@@ -153,9 +153,11 @@ impl SnapshotStore {
 
         let meta: SnapshotMeta = serde_json::from_slice(&raw[6..6 + meta_len])?;
         let data_len_offset = 6 + meta_len;
-        let data_len =
-            u64::from_be_bytes(raw[data_len_offset..data_len_offset + 8].try_into().unwrap())
-                as usize;
+        let data_len = u64::from_be_bytes(
+            raw[data_len_offset..data_len_offset + 8]
+                .try_into()
+                .unwrap(),
+        ) as usize;
         let data_start = data_len_offset + 8;
         if data_start + data_len != payload_end {
             return Err(SnapshotError::CorruptSnapshot(latest_path));
@@ -165,4 +167,3 @@ impl SnapshotStore {
         Ok(Some((meta, data)))
     }
 }
-

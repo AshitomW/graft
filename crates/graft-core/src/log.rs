@@ -1,7 +1,7 @@
 //! In-memory Raft log implementation with snapshot compaction, index, and term tracking.
 
-use thiserror::Error;
 use crate::types::{EntryType, Index, LogEntry, Term};
+use thiserror::Error;
 
 /// Errors encountered during log operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]

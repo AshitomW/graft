@@ -1,13 +1,13 @@
+use graft_core::{ConfChange, ConfChangeKind, QuorumModel, RaftConfig, Role};
+use graft_health::HealthSignal;
+use graft_multigroup::GroupStatus;
+use graft_node::GraftServer;
 use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::Arc;
 use std::time::Duration;
 use tempfile::tempdir;
 use tokio::sync::Mutex;
-use graft_core::{ConfChange, ConfChangeKind, QuorumModel, RaftConfig, Role};
-use graft_health::HealthSignal;
-use graft_multigroup::GroupStatus;
-use graft_node::GraftServer;
 
 async fn setup_3_node_cluster() -> (
     Vec<Arc<Mutex<GraftServer>>>,
@@ -41,8 +41,8 @@ async fn setup_3_node_cluster() -> (
         };
 
         let wal_path = temp_dirs[i].path().join(format!("wal-{id}.log"));
-        let server = GraftServer::start_with_listener(config, wal_path, listener, addrs.clone())
-            .unwrap();
+        let server =
+            GraftServer::start_with_listener(config, wal_path, listener, addrs.clone()).unwrap();
         servers.push(server);
     }
 
@@ -364,7 +364,11 @@ async fn test_real_large_blob_replication_and_linearizable_reads() {
                 let guard = s.lock().await;
                 if let Some(ts) = guard.closed_timestamp(1)
                     && ts > 0
-                    && guard.read_kv_follower(1, b"big_file_chunk", ts).ok().flatten() == Some(large_val.clone())
+                    && guard
+                        .read_kv_follower(1, b"big_file_chunk", ts)
+                        .ok()
+                        .flatten()
+                        == Some(large_val.clone())
                 {
                     ok_count += 1;
                 }
@@ -375,7 +379,10 @@ async fn test_real_large_blob_replication_and_linearizable_reads() {
             break;
         }
     }
-    assert!(followers_synced, "followers did not apply large blob + closed_timestamp read");
+    assert!(
+        followers_synced,
+        "followers did not apply large blob + closed_timestamp read"
+    );
 
     for s in &servers {
         s.lock().await.stop();
@@ -473,9 +480,14 @@ async fn test_real_multigroup_quiescence_and_dynamic_membership() {
     .await
     .unwrap();
 
-    GraftServer::propose_kv_committed(&leader1, 1, b"after_join".to_vec(), b"replicated_to_4".to_vec())
-        .await
-        .unwrap();
+    GraftServer::propose_kv_committed(
+        &leader1,
+        1,
+        b"after_join".to_vec(),
+        b"replicated_to_4".to_vec(),
+    )
+    .await
+    .unwrap();
 
     let mut node4_caught_up = false;
     for _ in 0..80 {
@@ -488,7 +500,10 @@ async fn test_real_multigroup_quiescence_and_dynamic_membership() {
             break;
         }
     }
-    assert!(node4_caught_up, "node 4 did not receive replicated state after promotion");
+    assert!(
+        node4_caught_up,
+        "node 4 did not receive replicated state after promotion"
+    );
 
     server4.lock().await.stop();
     for s in &servers {

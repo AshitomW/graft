@@ -1,11 +1,11 @@
+use graft_blob::{
+    BlobError, BlobStore, DiskCasStore, PayloadManager, compute_sha256, digest_to_hex,
+    hex_to_digest,
+};
 use std::collections::HashSet;
 use std::fs::OpenOptions;
 use std::io::{Read, Seek, SeekFrom, Write};
 use tempfile::tempdir;
-use graft_blob::{
-    compute_sha256, digest_to_hex, hex_to_digest, BlobError, BlobStore, DiskCasStore,
-    PayloadManager,
-};
 
 #[test]
 fn test_small_payload_inline() {
@@ -95,7 +95,11 @@ fn test_disk_cas_persistence_corruption_and_gc() {
         let hex = digest_to_hex(&digest_a);
         assert_eq!(hex_to_digest(&hex), Some(digest_a));
         let path_a = dir.path().join(&hex[0..2]).join(&hex[2..4]).join(&hex);
-        let mut f = OpenOptions::new().read(true).write(true).open(&path_a).unwrap();
+        let mut f = OpenOptions::new()
+            .read(true)
+            .write(true)
+            .open(&path_a)
+            .unwrap();
         f.seek(SeekFrom::Start(0)).unwrap();
         let mut b = [0u8; 1];
         f.read_exact(&mut b).unwrap();

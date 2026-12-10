@@ -29,6 +29,7 @@ tokio = { version = "1.43", features = ["full"] }
 tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 tempfile = "3.16"
+sha2 = "0.10"
 
 graft-sim = { path = "crates/graft-sim" }
 graft-core = { path = "crates/graft-core" }

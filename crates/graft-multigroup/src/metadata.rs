@@ -1,9 +1,9 @@
 //! Range metadata management and key-to-group routing (Range 0 coordination).
 
+use crate::group::GroupId;
+use graft_core::NodeId;
 use serde::{Deserialize, Serialize};
 use thiserror::Error;
-use graft_core::NodeId;
-use crate::group::GroupId;
 
 /// Errors during range operations.
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
@@ -132,6 +132,16 @@ impl MetadataRouter {
         self.ranges[left_idx].end_key = right_end;
         self.ranges.remove(left_idx + 1);
         Ok(())
+    }
+
+    /// Returns all managed range descriptors in key order.
+    pub fn ranges(&self) -> &[RangeDescriptor] {
+        &self.ranges
+    }
+
+    /// Reconstructs a `MetadataRouter` from a slice of range descriptors.
+    pub fn from_ranges(ranges: Vec<RangeDescriptor>) -> Self {
+        Self { ranges }
     }
 
     /// Returns the total number of managed ranges.

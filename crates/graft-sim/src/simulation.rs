@@ -1,10 +1,10 @@
 //! Deterministic simulation runner coordinating clock, network, and storage.
 
-use std::collections::BTreeMap;
-use std::time::Duration;
 use crate::clock::SimClock;
 use crate::disk::SimDisk;
 use crate::network::{NodeId, SimMessage, SimNetwork};
+use std::collections::BTreeMap;
+use std::time::Duration;
 
 /// Coordinator for deterministic cluster simulation.
 pub struct DeterministicRunner<T> {

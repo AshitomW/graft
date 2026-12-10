@@ -1,5 +1,5 @@
-use std::time::Duration;
 use graft_sim::DeterministicRunner;
+use std::time::Duration;
 
 #[test]
 fn test_deterministic_network_reproducibility() {
@@ -8,7 +8,9 @@ fn test_deterministic_network_reproducibility() {
 
     let run_simulation = |s: u64| -> Vec<(u64, u64, u64, u128)> {
         let mut runner = DeterministicRunner::<u64>::new(s, &nodes);
-        runner.network.set_latency(Duration::from_millis(5), Duration::from_millis(25));
+        runner
+            .network
+            .set_latency(Duration::from_millis(5), Duration::from_millis(25));
         runner.network.set_drop_rate(0.1);
 
         let mut trace = Vec::new();
@@ -21,14 +23,24 @@ fn test_deterministic_network_reproducibility() {
 
             let ready = runner.step(Duration::from_millis(2));
             for msg in ready {
-                trace.push((msg.source, msg.destination, msg.payload, msg.deliver_at.as_micros()));
+                trace.push((
+                    msg.source,
+                    msg.destination,
+                    msg.payload,
+                    msg.deliver_at.as_micros(),
+                ));
             }
         }
 
         while runner.network.pending_count() > 0 {
             let ready = runner.step(Duration::from_millis(5));
             for msg in ready {
-                trace.push((msg.source, msg.destination, msg.payload, msg.deliver_at.as_micros()));
+                trace.push((
+                    msg.source,
+                    msg.destination,
+                    msg.payload,
+                    msg.deliver_at.as_micros(),
+                ));
             }
         }
 

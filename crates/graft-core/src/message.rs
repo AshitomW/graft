@@ -1,7 +1,7 @@
 //! Consensus protocol message definitions.
 
-use serde::{Deserialize, Serialize};
 use crate::types::{Index, LogEntry, NodeId, SnapshotMeta, Term};
+use serde::{Deserialize, Serialize};
 
 /// Raft consensus message envelope.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
