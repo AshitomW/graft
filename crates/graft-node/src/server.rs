@@ -7,7 +7,7 @@ use crate::transport::{NetworkFaultConfig, TcpTransport, TransportError, WireMes
 use graft_blob::{BlobDigest, BlobError, BlobStore, DiskCasStore, PayloadManager};
 use graft_core::{
     CommitApplyPipeline, ConfChange, EntryType, Index, LogEntry, NodeId, QuorumModel, RaftConfig,
-    RaftEngine, Role, SnapshotMeta,
+    RaftEngine, Role, SnapshotMeta, Term,
 };
 use graft_health::{HealthMonitor, HealthSignal, HealthThresholds, MonitorConfig};
 use graft_multigroup::{GroupId, GroupStatus, MetadataRouter, MultiGroupRouter};
@@ -71,7 +71,7 @@ struct GroupRuntime {
     read_index: ReadIndexManager,
     lease: LeaseManager,
     closed_ts: ClosedTimestampManager,
-    pending_proposals: HashMap<Index, ProposalResponder>,
+    pending_proposals: HashMap<Index, (Term, ProposalResponder)>,
     pending_reads: HashMap<u64, oneshot::Sender<Result<(), ServerError>>>,
 }
 
@@ -662,7 +662,10 @@ impl GraftServer {
             if let Some(addr) = peer_addr {
                 s.peer_addresses.insert(change.node_id, addr);
             }
-            let leader_hint = s.router.engine(group_id).and_then(|e| e.leader_id);
+            let (leader_hint, propose_term) = match s.router.engine(group_id) {
+                Some(e) => (e.leader_id, e.current_term),
+                None => (None, 0),
+            };
             let idx = s
                 .router
                 .propose_conf_change(group_id, change)
@@ -676,7 +679,7 @@ impl GraftServer {
 
             let (tx, rx) = oneshot::channel();
             if let Some(grp) = s.groups.get_mut(&group_id) {
-                grp.pending_proposals.insert(idx, tx);
+                grp.pending_proposals.insert(idx, (propose_term, tx));
             }
             s.dirty_groups.insert(group_id);
             s.flush_and_send().await;
@@ -860,7 +863,7 @@ impl GraftServer {
         self.running.store(false, Ordering::Relaxed);
         self.transport.shutdown();
         for grp in self.groups.values_mut() {
-            for (_, tx) in grp.pending_proposals.drain() {
+            for (_, (_, tx)) in grp.pending_proposals.drain() {
                 let _ = tx.send(Err(ServerError::NotLeader { leader_hint: None }));
             }
             for (_, tx) in grp.pending_reads.drain() {
@@ -935,8 +938,8 @@ impl GraftServer {
 
         let mut any_proposed = false;
         for (gid, props) in by_group {
-            let (is_leader, leader_hint) = match self.router.engine(gid) {
-                Some(e) => (e.role == Role::Leader, e.leader_id),
+            let (is_leader, leader_hint, current_term) = match self.router.engine(gid) {
+                Some(e) => (e.role == Role::Leader, e.leader_id, e.current_term),
                 None => {
                     for p in props {
                         let _ = p.resp_tx.send(Err(ServerError::GroupNotFound(gid)));
@@ -965,7 +968,7 @@ impl GraftServer {
                     self.dirty_groups.insert(gid);
                     if let Some(grp) = self.groups.get_mut(&gid) {
                         for (idx, tx) in indices.into_iter().zip(senders.into_iter()) {
-                            grp.pending_proposals.insert(idx, tx);
+                            grp.pending_proposals.insert(idx, (current_term, tx));
                         }
                     }
                 }
@@ -1209,6 +1212,22 @@ impl GraftServer {
         // Process snapshots, read acks, closed timestamps, and committed entries.
         let now = self.start_instant.elapsed();
         for (gid, mut ready) in readies {
+            let leader_hint = self.router.engine(gid).and_then(|e| e.leader_id);
+            if let Some(trunc_idx) = ready.truncated_after
+                && let Some(grp) = self.groups.get_mut(&gid)
+            {
+                let stale: Vec<Index> = grp
+                    .pending_proposals
+                    .keys()
+                    .copied()
+                    .filter(|&idx| idx > trunc_idx)
+                    .collect();
+                for idx in stale {
+                    if let Some((_, tx)) = grp.pending_proposals.remove(&idx) {
+                        let _ = tx.send(Err(ServerError::NotLeader { leader_hint }));
+                    }
+                }
+            }
             if let Some((meta, snap_data)) = ready.snapshot_to_apply.take() {
                 let _ = self.snapshots.save_snapshot(gid, &meta, &snap_data);
                 let _ = self.wal.compact_group_up_to(gid, meta.last_included_index);
@@ -1218,6 +1237,17 @@ impl GraftServer {
                     grp.pipeline = CommitApplyPipeline::new(meta.last_included_index, 5000);
                     grp.applied_index = meta.last_included_index;
                     grp.blocked_tail.clear();
+                    let covered: Vec<Index> = grp
+                        .pending_proposals
+                        .keys()
+                        .copied()
+                        .filter(|&idx| idx <= meta.last_included_index)
+                        .collect();
+                    for idx in covered {
+                        if let Some((_, tx)) = grp.pending_proposals.remove(&idx) {
+                            let _ = tx.send(Err(ServerError::NotLeader { leader_hint }));
+                        }
+                    }
                     self.pending_apply_groups.insert(gid);
                 }
             }
@@ -1273,7 +1303,7 @@ impl GraftServer {
         let mut blob_gets = Vec::new();
 
         for gid in group_ids {
-            let (is_witness, snap_idx, targets) = {
+            let (is_witness, snap_idx, targets, leader_hint) = {
                 let Some(engine) = self.router.engine(gid) else {
                     continue;
                 };
@@ -1281,6 +1311,7 @@ impl GraftServer {
                     engine.config.witnesses.contains(&self.id),
                     engine.log.snapshot_index(),
                     self.group_remote_targets(gid),
+                    engine.leader_id,
                 )
             };
 
@@ -1319,7 +1350,7 @@ impl GraftServer {
                     let resp = match self.payloads.resolve_entry(&entry.data) {
                         Ok(resolved) => grp.state_machine.apply(&resolved),
                         Err(e) => {
-                            if let Some(tx) = grp.pending_proposals.remove(&entry.index) {
+                            if let Some((_, tx)) = grp.pending_proposals.remove(&entry.index) {
                                 let _ = tx.send(Err(ServerError::Blob(e)));
                             }
                             grp.applied_index = entry.index;
@@ -1328,13 +1359,21 @@ impl GraftServer {
                     };
 
                     grp.applied_index = entry.index;
-                    if let Some(tx) = grp.pending_proposals.remove(&entry.index) {
-                        let _ = tx.send(Ok((entry.index, resp)));
+                    if let Some((expected_term, tx)) = grp.pending_proposals.remove(&entry.index) {
+                        if entry.term == expected_term {
+                            let _ = tx.send(Ok((entry.index, resp)));
+                        } else {
+                            let _ = tx.send(Err(ServerError::NotLeader { leader_hint }));
+                        }
                     }
                 } else {
                     grp.applied_index = entry.index;
-                    if let Some(tx) = grp.pending_proposals.remove(&entry.index) {
-                        let _ = tx.send(Ok((entry.index, Vec::new())));
+                    if let Some((expected_term, tx)) = grp.pending_proposals.remove(&entry.index) {
+                        if entry.term == expected_term && entry.entry_type != EntryType::NoOp {
+                            let _ = tx.send(Ok((entry.index, Vec::new())));
+                        } else {
+                            let _ = tx.send(Err(ServerError::NotLeader { leader_hint }));
+                        }
                     }
                 }
             }
