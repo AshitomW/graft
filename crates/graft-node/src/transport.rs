@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 use std::net::SocketAddr;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex as StdMutex};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 use thiserror::Error;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::{TcpListener, TcpStream};
@@ -109,10 +109,12 @@ pub struct NetworkFaultConfig {
     pub blocked_peers: HashSet<SocketAddr>,
 }
 
+type PeerQueueMap = Arc<StdMutex<HashMap<SocketAddr, mpsc::Sender<(Instant, Vec<u8>)>>>>;
+
 /// Asynchronous TCP network transport managing non-blocking per-peer writer tasks.
 pub struct TcpTransport {
     local_addr: SocketAddr,
-    peer_queues: Arc<StdMutex<HashMap<SocketAddr, mpsc::Sender<Vec<u8>>>>>,
+    peer_queues: PeerQueueMap,
     running: Arc<AtomicBool>,
     stop_notify: Arc<Notify>,
     faults_enabled: Arc<AtomicBool>,
@@ -265,7 +267,7 @@ impl TcpTransport {
             }
         };
 
-        tx.try_send(framed)
+        tx.try_send((Instant::now(), framed))
             .map_err(|_| TransportError::QueueFull(target))
     }
 
@@ -280,7 +282,7 @@ impl TcpTransport {
 
     fn spawn_peer_writer(
         target: SocketAddr,
-        mut rx: mpsc::Receiver<Vec<u8>>,
+        mut rx: mpsc::Receiver<(Instant, Vec<u8>)>,
         running: Arc<AtomicBool>,
         faults_enabled: Arc<AtomicBool>,
         fault_config: Arc<StdMutex<NetworkFaultConfig>>,
@@ -290,7 +292,7 @@ impl TcpTransport {
             let mut rng_state: u64 = 0x9E37_79B9_7F4A_7C15 ^ (target.port() as u64).max(1);
 
             while running.load(Ordering::Relaxed) {
-                let Some(frame) = rx.recv().await else {
+                let Some((enqueued_at, frame)) = rx.recv().await else {
                     break;
                 };
 
@@ -326,9 +328,13 @@ impl TcpTransport {
                         .saturating_add(peer_delay)
                         .saturating_add(jitter_extra);
                     if delay_ms > 0 {
-                        tokio::time::sleep(Duration::from_millis(delay_ms)).await;
-                        if !running.load(Ordering::Relaxed) {
-                            break;
+                        let deliver_at = enqueued_at + Duration::from_millis(delay_ms);
+                        let remaining = deliver_at.saturating_duration_since(Instant::now());
+                        if !remaining.is_zero() {
+                            tokio::time::sleep(remaining).await;
+                            if !running.load(Ordering::Relaxed) {
+                                break;
+                            }
                         }
                     }
                 }
