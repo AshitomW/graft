@@ -397,3 +397,61 @@ fn test_ready_batching_and_read_index_context() {
     assert_eq!(log.term_at(1), Some(1));
     assert_eq!(log.entry_at(2).unwrap().data, b"y");
 }
+
+#[test]
+fn test_parallel_append_commit_gating() {
+    let mut cluster = HashMap::new();
+    for id in 1..=3 {
+        cluster.insert(id, RaftEngine::new(base_config(id, vec![1, 2, 3])));
+    }
+    for _ in 0..25 {
+        cluster.get_mut(&1).unwrap().tick();
+    }
+    deliver_all(&mut cluster);
+    assert_eq!(cluster.get(&1).unwrap().role, Role::Leader);
+    assert_eq!(cluster.get(&1).unwrap().commit_index, 1);
+
+    // Enable parallel append on the leader (sync durable_log_index to index 1).
+    let leader = cluster.get_mut(&1).unwrap();
+    let r = leader.take_ready();
+    assert!(!r.entries.is_empty() || leader.commit_index == 1);
+    leader.set_parallel_append(true);
+
+    // Propose index 2; outbound AppendEntries goes immediately to follower 2 before leader persists.
+    let idx = cluster
+        .get_mut(&1)
+        .unwrap()
+        .propose(b"pa-entry".to_vec())
+        .unwrap();
+    assert_eq!(idx, 2);
+    let msgs_from_leader = cluster.get_mut(&1).unwrap().take_outbox();
+    let msg_to_2 = msgs_from_leader
+        .into_iter()
+        .find(|m| m.to == 2)
+        .expect("append to follower 2");
+    cluster.get_mut(&2).unwrap().step(msg_to_2);
+    let acks_from_2 = cluster.get_mut(&2).unwrap().take_outbox();
+    for ack in acks_from_2 {
+        cluster.get_mut(&1).unwrap().step(ack);
+    }
+
+    // Even with follower 2 acked, leader cannot commit index 2 before on_persisted(2).
+    assert_eq!(cluster.get(&1).unwrap().commit_index, 1);
+
+    // Completing local WAL flush advances match_index[1] and immediately commits index 2.
+    cluster.get_mut(&1).unwrap().on_persisted(2);
+    assert_eq!(cluster.get(&1).unwrap().commit_index, 2);
+
+    // Single-voter cluster with parallel_append also waits for on_persisted before commit.
+    let mut single = RaftEngine::new(base_config(1, vec![1]));
+    for _ in 0..25 {
+        single.tick();
+    }
+    assert_eq!(single.role, Role::Leader);
+    let _ = single.take_ready();
+    single.set_parallel_append(true);
+    let s_idx = single.propose(b"single-pa".to_vec()).unwrap();
+    assert_eq!(single.commit_index, s_idx - 1);
+    single.on_persisted(s_idx);
+    assert_eq!(single.commit_index, s_idx);
+}

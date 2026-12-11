@@ -40,6 +40,18 @@ impl LeaseManager {
         self.granted_at = Some(timestamp);
     }
 
+    /// Returns the safe lease duration after deducting the clock drift guard.
+    pub fn safe_duration(&self) -> Duration {
+        self.config
+            .lease_duration
+            .saturating_sub(self.config.clock_drift_guard)
+    }
+
+    /// Returns the monotonic timestamp at which a lease renewed at `granted_at` expires.
+    pub fn valid_until(&self, granted_at: Duration) -> Duration {
+        granted_at.saturating_add(self.safe_duration())
+    }
+
     /// Explicitly invalidates the lease.
     pub fn expire(&mut self) {
         self.granted_at = None;

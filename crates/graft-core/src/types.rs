@@ -136,6 +136,8 @@ pub struct SnapshotMeta {
 pub struct Ready {
     /// Updated hard state if it changed since the last `take_ready`.
     pub hard_state: Option<HardState>,
+    /// True if `term` or `voted_for` changed since the last `take_ready` (forbids parallel message sends).
+    pub term_or_vote_changed: bool,
     /// True if `term`, `voted_for`, `truncated_after`, or `entries` require `fdatasync` before sending messages.
     pub needs_sync: bool,
     /// True if a quorum of peers acknowledged a heartbeat or append since the last `take_ready`.

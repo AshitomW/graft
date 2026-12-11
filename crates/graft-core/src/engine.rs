@@ -57,6 +57,8 @@ pub struct RaftEngine {
     rng: ChaCha8Rng,
     last_persisted_hard_state: HardState,
     last_persisted_log_index: Index,
+    durable_log_index: Index,
+    parallel_append: bool,
     pending_truncation: Option<Index>,
     local_snapshot: Option<(SnapshotMeta, Vec<u8>)>,
     pending_snapshot_to_apply: Option<(SnapshotMeta, Vec<u8>)>,
@@ -102,6 +104,8 @@ impl RaftEngine {
             rng,
             last_persisted_hard_state: HardState::default(),
             last_persisted_log_index: 0,
+            durable_log_index: 0,
+            parallel_append: false,
             pending_truncation: None,
             local_snapshot: None,
             pending_snapshot_to_apply: None,
@@ -157,6 +161,7 @@ impl RaftEngine {
         engine.last_applied = snap_index;
         engine.last_persisted_hard_state = restored_hs;
         engine.last_persisted_log_index = last_log_idx;
+        engine.durable_log_index = last_log_idx;
         engine.local_snapshot = local_snapshot;
 
         if restored_commit > snap_index {
@@ -361,17 +366,7 @@ impl RaftEngine {
 
         let last_idx = *indices.last().unwrap_or(&start_index);
         let _ = self.log.append(entries);
-
-        self.match_index.insert(self.config.id, last_idx);
-        self.next_index.insert(self.config.id, last_idx + 1);
-
-        if self.is_single_voter_self() {
-            let old = self.commit_index;
-            self.commit_index = last_idx;
-            self.apply_committed_conf_changes(old, last_idx);
-        } else {
-            self.bcast_append();
-        }
+        self.finish_append(last_idx);
 
         Ok(indices)
     }
@@ -390,19 +385,51 @@ impl RaftEngine {
         let entry = LogEntry::new_configuration(self.current_term, new_index, &change);
         let _ = self.log.append(vec![entry]);
         self.pending_conf_index = new_index;
-
-        self.match_index.insert(self.config.id, new_index);
-        self.next_index.insert(self.config.id, new_index + 1);
-
-        if self.is_single_voter_self() {
-            let old = self.commit_index;
-            self.commit_index = new_index;
-            self.apply_committed_conf_changes(old, new_index);
-        } else {
-            self.bcast_append();
-        }
+        self.finish_append(new_index);
 
         Ok(new_index)
+    }
+
+    /// Configures whether the runtime pipelines local WAL fsync in parallel with `AppendEntries`.
+    pub fn set_parallel_append(&mut self, enabled: bool) {
+        self.parallel_append = enabled;
+        if enabled {
+            self.durable_log_index = self.last_persisted_log_index;
+        }
+    }
+
+    /// Notifies the engine that WAL entries up to `persisted_index` are durably flushed to disk.
+    pub fn on_persisted(&mut self, persisted_index: Index) {
+        let clamped = persisted_index.min(self.log.last_index());
+        if clamped > self.durable_log_index {
+            self.durable_log_index = clamped;
+        }
+        if self.role == Role::Leader {
+            let self_id = self.config.id;
+            let prev = self.match_index.get(&self_id).copied().unwrap_or(0);
+            if self.durable_log_index > prev {
+                self.match_index.insert(self_id, self.durable_log_index);
+            }
+            self.maybe_advance_commit_index();
+        }
+    }
+
+    fn finish_append(&mut self, last_idx: Index) {
+        let self_match = if self.parallel_append {
+            self.durable_log_index.min(last_idx)
+        } else {
+            last_idx
+        };
+        self.match_index.insert(self.config.id, self_match);
+        self.next_index.insert(self.config.id, last_idx + 1);
+
+        if self.is_single_voter_self() && !self.parallel_append {
+            let old = self.commit_index;
+            self.commit_index = last_idx;
+            self.apply_committed_conf_changes(old, last_idx);
+        } else if !self.is_single_voter_self() {
+            self.bcast_append();
+        }
     }
 
     /// Initiates a `ReadIndex` round by broadcasting a heartbeat carrying `read_ctx`.
@@ -428,6 +455,9 @@ impl RaftEngine {
             }
             if self.last_persisted_log_index < idx {
                 self.last_persisted_log_index = idx;
+            }
+            if self.durable_log_index < idx {
+                self.durable_log_index = idx;
             }
             self.local_snapshot = Some((meta, data));
         }
@@ -520,6 +550,7 @@ impl RaftEngine {
 
         Ready {
             hard_state,
+            term_or_vote_changed,
             needs_sync,
             quorum_confirmed,
             truncated_after,
@@ -537,6 +568,9 @@ impl RaftEngine {
 
     fn truncate_log_after(&mut self, index: Index) {
         self.log.truncate_after(index);
+        if self.durable_log_index > index {
+            self.durable_log_index = index;
+        }
         if index < self.last_persisted_log_index {
             self.pending_truncation = Some(match self.pending_truncation {
                 Some(prev) => prev.min(index),
@@ -649,16 +683,7 @@ impl RaftEngine {
         let noop_index = last_index + 1;
         let noop = LogEntry::new_noop(self.current_term, noop_index);
         let _ = self.log.append(vec![noop]);
-        self.match_index.insert(self.config.id, noop_index);
-        self.next_index.insert(self.config.id, noop_index + 1);
-
-        if self.is_single_voter_self() {
-            let old = self.commit_index;
-            self.commit_index = noop_index;
-            self.apply_committed_conf_changes(old, noop_index);
-        } else {
-            self.bcast_append();
-        }
+        self.finish_append(noop_index);
     }
 
     fn become_follower(&mut self, term: Term, leader_id: Option<NodeId>) {
@@ -1016,6 +1041,7 @@ impl RaftEngine {
         self.commit_index = snap_idx;
         self.last_applied = snap_idx;
         self.last_persisted_log_index = snap_idx;
+        self.durable_log_index = snap_idx;
         self.pending_truncation = Some(snap_idx);
 
         if !meta.voters.is_empty() {
