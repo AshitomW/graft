@@ -281,6 +281,8 @@ pub struct GraftServer {
     dirty_groups: HashSet<GroupId>,
     pending_apply_groups: HashSet<GroupId>,
     simulated_wal_delay_us: Arc<AtomicU64>,
+    wal_sync_in_flight: usize,
+    wal_sync_started_at: Option<Instant>,
 }
 
 impl GraftServer {
@@ -364,6 +366,8 @@ impl GraftServer {
             dirty_groups: HashSet::new(),
             pending_apply_groups: HashSet::new(),
             simulated_wal_delay_us: Arc::new(AtomicU64::new(0)),
+            wal_sync_in_flight: 0,
+            wal_sync_started_at: None,
         };
 
         let sm = sm_factory(1);
@@ -1084,13 +1088,39 @@ impl GraftServer {
                 let _ = tx.send(Err(ServerError::NotLeader { leader_hint: None }));
             }
         }
+        self.wal_sync_in_flight = 0;
+        self.wal_sync_started_at = None;
         self.wal.shutdown();
+    }
+
+    fn total_pending_apply(&self) -> usize {
+        self.pending_apply_groups
+            .iter()
+            .filter_map(|gid| self.groups.get(gid))
+            .map(|g| g.pipeline.pending_count())
+            .sum()
     }
 
     /// Manually triggers a logical consensus tick, health check, gossip, and message delivery (`O(active)`).
     pub async fn process_tick(&mut self) -> Result<(), ServerError> {
         self.tick_counter += 1;
         self.health.tick();
+        if self.wal_sync_in_flight > 0
+            && let Some(started) = self.wal_sync_started_at
+        {
+            let elapsed_us = started.elapsed().as_micros() as u64;
+            if elapsed_us >= 50_000 {
+                let signal = HealthSignal::new(
+                    self.id,
+                    elapsed_us,
+                    0,
+                    self.total_pending_apply(),
+                    elapsed_us / 1000,
+                );
+                self.health.record_local_sample(&signal);
+                self.last_local_signal = Some(signal);
+            }
+        }
         let suppressed = self.health.should_suppress_candidacy();
 
         let now_ms = self.start_instant.elapsed().as_millis() as u64;
@@ -1131,13 +1161,7 @@ impl GraftServer {
 
         if self.tick_counter.is_multiple_of(5) {
             let signal = self.last_local_signal.take().unwrap_or_else(|| {
-                let pending: usize = self
-                    .pending_apply_groups
-                    .iter()
-                    .filter_map(|gid| self.groups.get(gid))
-                    .map(|g| g.pipeline.pending_count())
-                    .sum();
-                HealthSignal::new(self.id, 500, 0, pending, 100)
+                HealthSignal::new(self.id, 500, 0, self.total_pending_apply(), 100)
             });
             let gossip = WireMessage::HealthGossip(signal);
             for (&peer_id, &addr) in &self.peer_addresses {
@@ -1360,18 +1384,15 @@ impl GraftServer {
         let mut any_dirty = false;
 
         for done in dones {
+            if done.sync_batches > 0 {
+                self.wal_sync_in_flight = self.wal_sync_in_flight.saturating_sub(done.sync_batches);
+            }
             if done.did_sync {
-                let pending_total: usize = self
-                    .pending_apply_groups
-                    .iter()
-                    .filter_map(|gid| self.groups.get(gid))
-                    .map(|g| g.pipeline.pending_count())
-                    .sum();
                 let signal = HealthSignal::new(
                     self.id,
                     done.sync_elapsed_us,
                     0,
-                    pending_total,
+                    self.total_pending_apply(),
                     done.sync_elapsed_us / 1000,
                 );
                 self.health.record_local_sample(&signal);
@@ -1385,6 +1406,12 @@ impl GraftServer {
                 }
             }
             after_sync_msgs.extend(done.after_sync_msgs);
+        }
+
+        if self.wal_sync_in_flight == 0 {
+            self.wal_sync_started_at = None;
+        } else {
+            self.wal_sync_started_at = Some(Instant::now());
         }
 
         if !after_sync_msgs.is_empty() {
@@ -1452,6 +1479,12 @@ impl GraftServer {
         }
 
         if !wal_ops.is_empty() || !persisted.is_empty() || !after_sync_msgs.is_empty() {
+            if any_needs_sync {
+                self.wal_sync_in_flight += 1;
+                if self.wal_sync_started_at.is_none() {
+                    self.wal_sync_started_at = Some(Instant::now());
+                }
+            }
             self.wal.enqueue_write_batch(WalWriteBatch {
                 ops: wal_ops,
                 needs_sync: any_needs_sync,

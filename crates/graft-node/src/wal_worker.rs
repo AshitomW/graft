@@ -44,6 +44,8 @@ pub struct WalBatchDone {
     pub sync_elapsed_us: u64,
     /// True if at least one `sync_data()` barrier ran for this completion.
     pub did_sync: bool,
+    /// Number of coalesced `WriteBatch`es whose `needs_sync` flag was true.
+    pub sync_batches: usize,
 }
 
 enum WalCmd {
@@ -109,12 +111,16 @@ impl WalHandle {
 
                     let start = Instant::now();
                     let mut any_needs_sync = false;
+                    let mut sync_batches = 0usize;
                     let mut max_delay_us = 0u64;
                     let mut persisted = Vec::new();
                     let mut after_sync_msgs = Vec::new();
 
                     for batch in batches {
-                        any_needs_sync |= batch.needs_sync;
+                        if batch.needs_sync {
+                            any_needs_sync = true;
+                            sync_batches += 1;
+                        }
                         max_delay_us = max_delay_us.max(batch.simulated_delay_us);
                         for op in batch.ops {
                             match op {
@@ -147,6 +153,7 @@ impl WalHandle {
                             after_sync_msgs,
                             sync_elapsed_us,
                             did_sync: any_needs_sync,
+                            sync_batches,
                         });
                     }
                 }
