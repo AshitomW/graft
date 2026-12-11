@@ -107,3 +107,11 @@ Run real OS environment tests:
 ```bash
 cargo test -p graft-node --test real_environment_test
 ```
+
+## Testing Disclaimer
+
+All cluster tests, fault-injection scenarios, and throughput/latency characteristics observed in this repository were run on a single local development machine using in-process nodes, loopback TCP (`127.0.0.1`), and one shared local SSD. Actual performance, tail latency, recovery behavior, and failure handling in a real multi-host distributed deployment will vary significantly depending on hardware, storage devices, physical network topology, packet loss, and workload.
+
+## License
+
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for full license text.
