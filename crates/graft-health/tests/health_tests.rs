@@ -75,3 +75,16 @@ fn test_pure_disk_stall_triggers_stepdown_even_with_zero_lag_and_queue() {
     assert!(monitor.should_suppress_candidacy());
     assert_eq!(monitor.should_step_down(), Some(2));
 }
+
+#[test]
+fn test_no_candidacy_suppression_without_healthy_peer() {
+    let mut monitor = HealthMonitor::new(1, MonitorConfig::default(), HealthThresholds::default());
+    // Degrade peer 2 as well (e.g., shared-SSD contention across all nodes).
+    monitor.record_peer_signal(&HealthSignal::new(2, 200_000, 100, 5_000, 100));
+
+    let bad = HealthSignal::new(1, 200_000, 100, 5_000, 100);
+    for _ in 0..10 {
+        monitor.record_local_sample(&bad);
+    }
+    assert!(!monitor.should_suppress_candidacy());
+}

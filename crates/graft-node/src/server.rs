@@ -1106,10 +1106,11 @@ impl GraftServer {
         self.tick_counter += 1;
         self.health.tick();
         if self.wal_sync_in_flight > 0
+            && self.tick_counter.is_multiple_of(2)
             && let Some(started) = self.wal_sync_started_at
         {
             let elapsed_us = started.elapsed().as_micros() as u64;
-            if elapsed_us >= 50_000 {
+            if elapsed_us >= 65_000 {
                 let signal = HealthSignal::new(
                     self.id,
                     elapsed_us,

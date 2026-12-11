@@ -90,9 +90,13 @@ impl HealthMonitor {
         self.ticks_since_stepdown = self.ticks_since_stepdown.saturating_add(1);
     }
 
-    /// Returns true if the node health is too degraded to campaign for leadership.
+    /// Returns true if the node is degraded AND at least one healthy peer can lead instead.
     pub fn should_suppress_candidacy(&self) -> bool {
         self.is_degraded
+            && self
+                .peer_scores
+                .iter()
+                .any(|(&id, &score)| id != self.local_id && score >= self.config.recovery_threshold)
     }
 
     /// Evaluates if the leader should voluntarily step down, returning the best peer to transfer to.
