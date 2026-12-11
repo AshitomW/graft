@@ -1,6 +1,7 @@
 //! Real OS TCP socket transport with multiplexed wire envelopes, frame limits,
 //! and non-blocking per-peer background writer tasks.
 
+use crate::wire_codec::{decode_wire, encode_wire};
 use graft_blob::BlobDigest;
 use graft_core::{Message, NodeId};
 use graft_health::HealthSignal;
@@ -233,7 +234,7 @@ impl TcpTransport {
 
     /// Non-blockingly enqueues a `WireMessage` onto the target peer's dedicated writer task.
     pub fn send_wire(&self, target: SocketAddr, msg: &WireMessage) -> Result<(), TransportError> {
-        let payload = serde_json::to_vec(msg)?;
+        let payload = encode_wire(msg)?;
         if payload.len() > MAX_FRAME_SIZE {
             return Err(TransportError::FrameTooLarge(payload.len()));
         }
@@ -376,7 +377,6 @@ impl TcpTransport {
 
         let mut buf = vec![0u8; len];
         stream.read_exact(&mut buf).await?;
-        let msg: WireMessage = serde_json::from_slice(&buf)?;
-        Ok(msg)
+        decode_wire(&buf)
     }
 }
